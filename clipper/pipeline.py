@@ -1,0 +1,63 @@
+"""source video -> transcript -> picked moments -> rendered clips + X captions. emit(kind, **kw) reports progress."""
+import argparse, json, re, shutil, subprocess, sys, traceback
+from pathlib import Path
+from . import transcribe as T, pick as P, render as R, captions as C
+
+def hms(t):
+    t = int(round(t)); return f"{t//3600}:{t%3600//60:02d}:{t%60:02d}"
+
+def parse_time(s):
+    parts = [float(x) for x in s.split(":")]
+    return sum(p * 60 ** i for i, p in enumerate(reversed(parts)))
+
+def parse_options(text):
+    """'<link> 9:16 clips=4 speaker=DegenLotus from=20:00 to=45:00'"""
+    o = {"ratio": "16:9", "n": 4, "speaker": "Speaker", "from": None, "to": None}
+    if re.search(r"\b9\s*:\s*16\b", text): o["ratio"] = "9:16"
+    if m := re.search(r"\b(?:clips?|n)\s*[=:]\s*(\d)", text, re.I): o["n"] = max(1, min(5, int(m.group(1))))
+    if m := re.search(r"speaker\s*[=:]\s*(.+?)(?=\s+(?:clips?|n|from|to|speaker)\s*[=:]|\s+9\s*:\s*16|\s+16\s*:\s*9|$)", text, re.I | re.S): o["speaker"] = m.group(1).strip().strip("\"'") or "Speaker"
+    for k in ("from", "to"):
+        if m := re.search(rf"\b{k}\s*[=:]\s*([\d:.]+)", text, re.I): o[k] = parse_time(m.group(1))
+    return o
+
+def run(source, opts, outdir, emit):
+    outdir = Path(outdir); outdir.mkdir(parents=True, exist_ok=True)
+    work = outdir / "work"; work.mkdir(exist_ok=True)
+    offset = 0.0
+    if opts["from"] is not None or opts["to"] is not None:
+        a, b = opts["from"] or 0.0, opts["to"]
+        cut = work / "section.mp4"
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", str(a)] + (["-t", str(b - a)] if b else []) + ["-i", str(source), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-c:a", "aac", "-b:a", "160k", str(cut)]
+        subprocess.run(cmd, check=True); source, offset = cut, a
+    emit("status", text="Transcribing…")
+    words, engine = T.transcribe(source, work)
+    lines = T.make_lines(words)
+    total = words[-1]["end"]
+    emit("status", text=f"Transcribed {hms(total)} of speech ({len(words)} words, {engine}). Picking moments…")
+    picks, method = P.pick(lines, opts["n"], opts["speaker"])
+    if not picks:
+        emit("error", text="I couldn't find a complete moment between 12 and 58 seconds in this video."); return []
+    emit("status", text=f"Picked {len(picks)} moment(s) using {method}. Rendering…")
+    results = []
+    for k, p in enumerate(picks, 1):
+        t0 = max(0.0, p["t0"] - 0.05); t1 = min(p["t1"] + 0.2, t0 + 59.5)
+        out = outdir / f"clip{k}-{p['category']}-{opts['ratio'].replace(':', 'x')}.mp4"
+        info = R.render_clip(source, words, t0, t1, out, opts["ratio"], work)
+        if info["size"] > 48 * 1024 * 1024:
+            info = R.render_clip(source, words, t0, t1, out, opts["ratio"], work, crf=26)
+        cap = C.x_caption(p["hook"], opts["speaker"], p["quotes"])
+        res = {"n": k, "category": p["category"], "start": hms(t0 + offset), "end": hms(t1 + offset), "duration": info["duration"], "path": str(out),
+               "size": info["size"], "x_caption": cap, "ai_hook": p["ai_hook"], "ratio": opts["ratio"]}
+        results.append(res)
+        emit("clip", **res)
+    (outdir / "captions.md").write_text("\n\n---\n\n".join(f"Clip {r['n']} — {r['category']} — source {r['start']}–{r['end']} ({r['duration']:.1f}s)\n\n{r['x_caption']}" for r in results))
+    shutil.rmtree(work, ignore_errors=True)
+    return results
+
+if __name__ == "__main__":  # local test: python -m clipper.pipeline FILE [options as one string] --out DIR
+    ap = argparse.ArgumentParser(); ap.add_argument("file"); ap.add_argument("options", nargs="?", default=""); ap.add_argument("--out", default="out-test")
+    a = ap.parse_args()
+    def emit(kind, **kw):
+        print(f"[{kind}]", kw.get("text") or json.dumps({k: v for k, v in kw.items() if k != 'x_caption'}), flush=True)
+        if kind == "clip": print(kw["x_caption"], "\n", flush=True)
+    run(a.file, parse_options(a.options), a.out, emit)

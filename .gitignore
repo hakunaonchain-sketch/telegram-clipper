@@ -1,0 +1,9 @@
+.venv/
+out-test/
+__pycache__/
+*.mp4
+fonts/*.ttf
+.gemini_key
+.env
+*.key
+jobs.json
