@@ -1,0 +1,37 @@
+name: clipper
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # checks Telegram every 5 min (GitHub may delay scheduled runs)
+  workflow_dispatch: {}      # "Run workflow" button = check Telegram right now
+concurrency:
+  group: clipper
+  cancel-in-progress: false
+jobs:
+  clip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      ALLOWED_USER_ID: ${{ secrets.ALLOWED_USER_ID }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - name: Check Telegram
+        id: peek
+        run: pip install -q requests && python -m clipper.bot peek
+      - name: Install tools
+        if: steps.peek.outputs.has_jobs == 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install -q -r requirements.txt
+          mkdir -p fonts
+          for f in Poppins-ExtraBold Poppins-SemiBold; do [ -f fonts/$f.ttf ] || curl -sSL -o fonts/$f.ttf https://github.com/google/fonts/raw/main/ofl/poppins/$f.ttf; done
+      - name: Make clips
+        if: steps.peek.outputs.has_jobs == 'true'
+        run: python -m clipper.bot process
+      - name: Tell Telegram if it crashed
+        if: failure() && steps.peek.outputs.has_jobs == 'true'
+        run: python -m clipper.bot fail
