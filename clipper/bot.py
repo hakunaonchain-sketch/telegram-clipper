@@ -58,7 +58,8 @@ def process():
             def emit(kind, **kw):
                 if kind in ("status", "error"): tg.send_message(chat, kw["text"])
                 elif kind == "clip":
-                    cap = f"Clip {kw['n']} · {kw['category']} · {kw['duration']:.0f}s · source {kw['start']}–{kw['end']}"
+                    cap = (f"Clip {kw['n']} · {kw['category']} · {kw['duration']:.0f}s · source {kw['start']}–{kw['end']}\n"
+                           f"Hook score {kw['hook_score']}/100\nOn-screen headline: {kw['headline']}\nOpening line: \"{kw['opening']}\"")
                     r = tg.send_video(chat, kw["path"], cap, *((1920, 1080) if kw["ratio"] == "16:9" else (1080, 1920)))
                     if not r.get("ok"): tg.send_message(chat, f"Clip {kw['n']} rendered but Telegram refused the upload: {r.get('description')}")
                     note = "" if kw["ai_hook"] else "\n\n(Hook was auto-built from a quote because the AI hook failed a check. Rewrite it if you want.)"

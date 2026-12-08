@@ -2,3 +2,7 @@
 Telegram bot that cuts 3-5 short clips from a podcast/stream link and returns them with burned-in captions and X captions.
 Runs free on GitHub Actions (public repo). See SETUP.md. Pipeline: `clipper/bot.py` (Telegram) -> `download.py` -> `transcribe.py` (Groq Whisper, local faster-whisper fallback) -> `pick.py` (Gemini/Groq free tiers, heuristic fallback) -> `render.py` (ffmpeg + libass) -> `captions.py`.
 Local test: `python -m clipper.pipeline FILE "9:16 clips=3 speaker=Name from=21:30 to=28:30" --out out-test`; offline checks: `python scripts/test_pick.py`, `python scripts/test_bot.py`.
+
+## Hook-first picking
+`clipper/hooks.py` + `clipper/pick.py`: every clip must open on a standalone hook sentence (number/money, contrarian claim, story cold-open, direct "you", famous name), never on filler ("so", "yeah", "um", "and") or mid-thought, and must end on a complete sentence (the payoff). Score = 40% hook in the first ~3 s, 25% payoff, 15% works without visuals, 20% finance relevance. Each clip is sent with a hook score (0-100), the exact opening line and a 5-8 word on-screen headline. Cuts land on word boundaries.
+Research links: help.opus.pro/docs/article/virality-score, marcandrews.com/opusclip-virality-score-what-it-measures, fluxnote.io/blog/short-form-hook-library-500-viral-videos, blog.redhub.ai/first-3-seconds-of-a-video, reelstck.com/blog/anatomy-of-a-3-second-viral-hook

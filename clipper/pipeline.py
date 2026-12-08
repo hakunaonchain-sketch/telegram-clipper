@@ -34,23 +34,28 @@ def run(source, opts, outdir, emit):
     lines = T.make_lines(words)
     total = words[-1]["end"]
     emit("status", text=f"Transcribed {hms(total)} of speech ({len(words)} words, {engine}). Picking moments…")
-    picks, method = P.pick(lines, opts["n"], opts["speaker"])
+    picks, method = P.pick(lines, opts["n"], opts["speaker"], words)
     if not picks:
-        emit("error", text="I couldn't find a complete moment between 12 and 58 seconds in this video."); return []
+        emit("error", text="I couldn't find a moment of 12 to 58 seconds that opens on a clean, standalone hook sentence and ends on its payoff."); return []
     emit("status", text=f"Picked {len(picks)} moment(s) using {method}. Rendering…")
     results = []
     for k, p in enumerate(picks, 1):
-        t0 = max(0.0, p["t0"] - 0.05); t1 = min(p["t1"] + 0.2, t0 + 59.5)
+        # word-level cut: start just before the hook word, end just after the last word, never clipping into a neighbouring word
+        prev_end = words[p["i0"] - 1]["end"] if p["i0"] > 0 else 0.0
+        t0 = max(0.0, min(p["t0"], max(prev_end + 0.03, p["t0"] - 0.08)))
+        nxt = words[p["i1"] + 1]["start"] if p["i1"] + 1 < len(words) else p["t1"] + 0.3
+        t1 = min(max(p["t1"] + 0.05, min(p["t1"] + 0.25, nxt - 0.03)), t0 + 59.5)
         out = outdir / f"clip{k}-{p['category']}-{opts['ratio'].replace(':', 'x')}.mp4"
         info = R.render_clip(source, words, t0, t1, out, opts["ratio"], work)
         if info["size"] > 48 * 1024 * 1024:
             info = R.render_clip(source, words, t0, t1, out, opts["ratio"], work, crf=26)
         cap = C.x_caption(p["hook"], opts["speaker"], p["quotes"])
         res = {"n": k, "category": p["category"], "start": hms(t0 + offset), "end": hms(t1 + offset), "duration": info["duration"], "path": str(out),
-               "size": info["size"], "x_caption": cap, "ai_hook": p["ai_hook"], "ratio": opts["ratio"]}
+               "size": info["size"], "x_caption": cap, "ai_hook": p["ai_hook"], "ratio": opts["ratio"],
+               "headline": p["headline"], "opening": p["opening"], "hook_score": p["hook_score"]}
         results.append(res)
         emit("clip", **res)
-    (outdir / "captions.md").write_text("\n\n---\n\n".join(f"Clip {r['n']} — {r['category']} — source {r['start']}–{r['end']} ({r['duration']:.1f}s)\n\n{r['x_caption']}" for r in results))
+    (outdir / "captions.md").write_text("\n\n---\n\n".join(f"Clip {r['n']} — {r['category']} — source {r['start']}–{r['end']} ({r['duration']:.1f}s)\nHook {r['hook_score']}/100 · headline: {r['headline']}\nOpens: \"{r['opening']}\"\n\n{r['x_caption']}" for r in results))
     shutil.rmtree(work, ignore_errors=True)
     return results
 

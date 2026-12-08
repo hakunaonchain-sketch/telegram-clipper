@@ -2,6 +2,7 @@
 all timestamps and quotes come from the real transcript, never from the model. Heuristic fallback if no LLM works."""
 import json, os, re, sys, time
 import requests
+from . import hooks as H
 
 MAX_S, MIN_S = 58.0, 12.0
 GEMINI_MODELS = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite").split(",")
@@ -10,15 +11,18 @@ GROQ_MODELS = os.environ.get("GROQ_LLM_MODEL", "openai/gpt-oss-120b,openai/gpt-o
 def log(*a): print(*a, file=sys.stderr, flush=True)
 def mmss(t): t = int(t); return f"{t//3600}:{t%3600//60:02d}:{t%60:02d}" if t >= 3600 else f"{t//60}:{t%60:02d}"
 
-PROMPT = """You are a short-form video editor picking clips from a podcast/stream transcript.
-Each line is "[id] m:ss text". Pick up to {n} moments. Rules:
-- A moment is a COMPLETE message: a hook in the first line and a clear payoff by the last line. Never start or end mid-thought.
+PROMPT = """You are a short-form editor picking clips from a podcast/stream transcript for FINANCE viewers (stocks, crypto, business, money).
+Each line is "[id] m:ss text". Return up to {n} candidate moments, best first. Rules:
+- HOOK FIRST. "start_line" MUST be a line that opens with a strong, self-contained hook sentence a stranger understands with zero context: a specific number or money amount, a contrarian or surprising claim, a cold-open story ("I lost...", "In 1972..."), a direct challenge to "you", or a famous name or company. Skip any lead-in or setup lines before it.
+- NEVER start on filler ("so", "yeah", "um", "and", "but", "because") or mid-thought, never on a line that needs the previous line to make sense. Never end mid-thought.
+- A moment ends on its PAYOFF: the line that lands the point, punchline or answer. It must work with audio only (no "look at this chart").
 - Length between {mn} and {mx} seconds of source time (use the timestamps). Never exceed {mx}.
-- Categories: funny, educative, or controversial.
-- Moments must not overlap.
+- Categories: funny, educative, or controversial. Moments must not overlap.
 - "hook": ONE sentence, news-style, naming the speaker ({speaker}), describing only what is actually said in the lines. Do not add any fact, number, or name that is not in the lines.
-- "quote_lines": 2-3 line ids from inside the moment that are the strongest quotable lines (the code copies them verbatim, do not retype them).
-Return ONLY JSON: {{"clips":[{{"start_line":int,"end_line":int,"category":"funny|educative|controversial","score":1-10,"hook":"...","quote_lines":[int,...]}}]}}
+- "headline": a 5-8 word on-screen hook headline using only facts from the lines.
+- "quote_lines": 2-3 line ids from inside the moment that are the strongest quotable lines (the code copies them verbatim).
+- Scores 1-10: "hook_strength" (how hard the first 3 seconds grab a finance viewer), "payoff" (complete thought + clear payoff), "standalone" (works without visuals or earlier context), "finance" (relevance to money/markets/business).
+Return ONLY JSON: {{"clips":[{{"start_line":int,"end_line":int,"category":"funny|educative|controversial","hook_strength":1-10,"payoff":1-10,"standalone":1-10,"finance":1-10,"hook":"...","headline":"...","quote_lines":[int,...]}}]}}
 
 TRANSCRIPT:
 {text}"""
@@ -74,7 +78,7 @@ def llm_candidates(lines, n, speaker):
             out = []
             for ci, ch in enumerate(chunks):
                 if ci and kind == "groq": time.sleep(62)
-                per = n if len(chunks) == 1 else max(2, n)
+                per = min(12, n * 3) if len(chunks) == 1 else max(3, n * 2)
                 j, used = (call_gemini if kind == "gemini" else call_groq)(PROMPT.format(n=per, mn=int(MIN_S), mx=int(MAX_S), speaker=speaker, text=_lines_text(ch)), key)
                 out += j.get("clips", [])
             if out: return out, used
@@ -82,36 +86,72 @@ def llm_candidates(lines, n, speaker):
             log(f"{kind} failed:", repr(e)[:200])
     return [], None
 
-def _fit(lines, c):
-    """Validate a model proposal against the real transcript; return dict with real timestamps or None."""
+STRONG = re.compile(r"\b(never|always|wrong|scam|secret|mistake|truth|rug|insane|crazy|million|billion|rich|broke|lost|won|stupid|best|worst|fuck|shit)\b", re.I)
+FUNNY = re.compile(r"\b(lol|haha|joke|jokes|laugh|funny|kidding|bro)\b", re.I)
+CONTRO = re.compile(r"\b(wrong|scam|never|overrated|rug|stupid|lying|fake|trash|dead)\b", re.I)
+
+W_HOOK, W_PAYOFF, W_STAND, W_FIN = 0.40, 0.25, 0.15, 0.20   # hook in the first ~3 s weighs the most
+MIN_HOOK = 35
+
+def _num(c, k):
+    try: v = float(c.get(k)); return max(0.0, min(100.0, v * 10)) if 0 < v <= 10 else None
+    except Exception: return None
+
+def _fit(lines, words, c, allow_mid=False):
+    """Validate a proposal against the real transcript, snap the start to a standalone hook sentence (word-level), end on a complete sentence."""
     try: a, b = int(c["start_line"]), int(c["end_line"])
     except Exception: return None
     if not (0 <= a <= b < len(lines)): return None
-    while b > a and lines[b]["end"] - lines[a]["start"] > MAX_S - 0.4: b -= 1  # trim whole lines off the end
-    dur = lines[b]["end"] - lines[a]["start"]
-    if dur < MIN_S or dur > MAX_S - 0.4: return None
-    return {"a": a, "b": b, "score": float(c.get("score", 5) or 5), "category": str(c.get("category", "highlight")).lower(),
-            "hook": str(c.get("hook", "")).strip(), "quote_lines": [q for q in c.get("quote_lines", []) if isinstance(q, int) and a <= q <= b]}
+    while b > a and (lines[b]["end"] - lines[a]["start"] > MAX_S - 0.4 or not H.TERMINAL.search(lines[b]["text"].strip())): b -= 1
+    best = None
+    for s in range(max(0, a - 2), min(b, a + 4) + 1):   # skip lead-in lines, or pull back 1-2 lines when a clearly stronger hook sentence sits just before
+        o = H.opener_info(words, lines, s)
+        if o["mid_thought"] and not allow_mid: continue
+        dur = lines[b]["end"] - o["t0"]
+        if dur < MIN_S or dur > MAX_S - 0.4: continue
+        hs, sent, why = H.hook_strength(words, o["i0"])
+        opt = hs - 4 * abs(s - a) - (40 if o["mid_thought"] else 0)
+        if best is None or opt > best[0]: best = (opt, s, o, hs, sent, why)
+    if not best: return None
+    _, s, o, hs, sent, why = best
+    clip_text = " ".join(l["text"] for l in lines[s:b + 1])
+    llm = {k: _num(c, k) for k in ("hook_strength", "payoff", "standalone", "finance")}
+    hook = hs if llm["hook_strength"] is None else 0.5 * hs + 0.5 * llm["hook_strength"]
+    payoff = llm["payoff"] if llm["payoff"] is not None else H.payoff_score([l["text"] for l in lines[s:b + 1]])
+    stand = llm["standalone"] if llm["standalone"] is not None else H.standalone_score(clip_text, o["text"])
+    fin = llm["finance"] if llm["finance"] is not None else H.finance_score(clip_text)
+    if llm["hook_strength"] is not None: stand = 0.5 * stand + 0.5 * H.standalone_score(clip_text, o["text"])
+    total = W_HOOK * hook + W_PAYOFF * payoff + W_STAND * stand + W_FIN * fin + (4 if llm["hook_strength"] is not None else 0) - (25 if o["mid_thought"] else 0)
+    words_o = sent.split()
+    opening = sent if len(words_o) <= 25 else " ".join(words_o[:25]) + "…"
+    return {"a": s, "b": b, "i0": o["i0"], "t0": o["t0"], "score": total, "hook_score": int(round(hook)), "opening": H.tidy(opening), "why": why,
+            "category": str(c.get("category", "highlight")).lower(), "hook": str(c.get("hook", "") or "").strip(), "headline": c.get("headline"),
+            "quote_lines": [q for q in c.get("quote_lines", []) if isinstance(q, int) and s <= q <= b], "mid": o["mid_thought"]}
 
-STRONG = re.compile(r"\b(never|always|wrong|scam|secret|mistake|truth|rug|insane|crazy|million|billion|rich|broke|lost|won|stupid|best|worst|fuck|shit)\b", re.I)
-FUNNY = re.compile(r"\b(lol|haha|joke|jokes|laugh|funny|kidding|bro)\b", re.I)
-EDU = re.compile(r"\b(because|means|how to|you need|the reason|rule|strategy|works|example)\b", re.I)
-CONTRO = re.compile(r"\b(wrong|scam|never|overrated|rug|stupid|lying|fake|trash|dead)\b", re.I)
-
-def heuristic_candidates(lines, n):
+def heuristic_candidates(lines, words, n):
+    """Hook-first fallback/top-up: every line that opens cleanly on a strong sentence, ended on the last full sentence that fits."""
     out = []
     for i in range(len(lines)):
+        o = H.opener_info(words, lines, i)
+        if o["mid_thought"]: continue
+        hs, _, _ = H.hook_strength(words, o["i0"])
+        if hs < 50: continue
+        j_best = None
         for j in range(i, len(lines)):
-            d = lines[j]["end"] - lines[i]["start"]
+            d = lines[j]["end"] - o["t0"]
             if d > MAX_S - 0.4: break
-            if d < 20 or not re.search(r"[.?!]$", lines[j]["text"]): continue
-            t = " ".join(l["text"] for l in lines[i:j + 1])
-            words = len(t.split())
-            s = 2 * len(re.findall(r"[\d$%]", t)) ** 0.5 + 1.5 * t.count("?") + len(STRONG.findall(t)) + 4 * (words / d) / 3
-            cat = "funny" if len(FUNNY.findall(t)) >= 2 else "controversial" if len(CONTRO.findall(t)) >= 2 else "educative"
-            out.append({"start_line": i, "end_line": j, "score": s, "category": cat, "hook": "", "quote_lines": []})
-    out.sort(key=lambda c: -c["score"])
-    return out[:200]
+            if d >= 18 and H.TERMINAL.search(lines[j]["text"].strip()) and d <= 48: j_best = j
+        if j_best is None:
+            for j in range(i, len(lines)):
+                d = lines[j]["end"] - o["t0"]
+                if d > MAX_S - 0.4: break
+                if d >= MIN_S and H.TERMINAL.search(lines[j]["text"].strip()): j_best = j
+        if j_best is None: continue
+        t = " ".join(l["text"] for l in lines[i:j_best + 1])
+        cat = "funny" if len(FUNNY.findall(t)) >= 2 else "controversial" if len(CONTRO.findall(t)) >= 2 else "educative"
+        out.append((hs, {"start_line": i, "end_line": j_best, "category": cat}))
+    out.sort(key=lambda x: -x[0])
+    return [c for _, c in out[:max(12, n * 4)]]
 
 def _pick_quotes(lines, f):
     ids = f["quote_lines"][:3]
@@ -127,25 +167,39 @@ def _hook_ok(hook, clip_text):
     ct = clip_text.lower().replace(",", "")
     return all(x.replace(",", "") in ct or x.strip(".") in ct for x in nums)
 
-def pick(lines, n, speaker):
+def _choose(lines, fitted, n):
+    fitted = sorted(fitted, key=lambda f: -f["score"])
+    strong = [f for f in fitted if f["hook_score"] >= MIN_HOOK]
+    pool = strong if len(strong) >= min(n, 2) else fitted
+    chosen = []
+    for f in pool:
+        t0, t1 = f["t0"], lines[f["b"]]["end"]
+        if all(t1 < c["t0"] - 1 or t0 > lines[c["b"]]["end"] + 1 for c in chosen): chosen.append(f)
+        if len(chosen) >= n: break
+    return chosen
+
+def pick(lines, n, speaker, words=None):
     n = max(1, min(int(n), 5))
+    if words is None:  # offline callers: rebuild a word list from the lines (even spacing inside each line)
+        words = []
+        for l in lines:
+            toks = l["text"].split(); step = (l["end"] - l["start"]) / max(1, len(toks)); l["i0"] = len(words)
+            for k, t in enumerate(toks): words.append({"word": t, "start": l["start"] + k * step, "end": l["start"] + (k + 1) * step})
+            l["i1"] = len(words) - 1
     cands, used = llm_candidates(lines, n, speaker)
     method = used or "heuristic (no AI quota available)"
-    fitted = [f for f in (_fit(lines, c) for c in cands) if f]
-    if len(fitted) < min(n, 3):
-        h = [f for f in (_fit(lines, c) for c in heuristic_candidates(lines, n)) if f]
-        if used:
-            for f in h: f["score"] = f["score"] / 1000.0  # AI picks always outrank heuristic top-ups
-        fitted += h
-        if not used: method = "heuristic (no AI quota available)"
-        elif h: method += " + heuristic top-up"
-    fitted.sort(key=lambda f: -f["score"])
-    chosen = []
-    for f in fitted:
-        t0, t1 = lines[f["a"]]["start"], lines[f["b"]]["end"]
-        if all(t1 < lines[c["a"]]["start"] - 1 or t0 > lines[c["b"]]["end"] + 1 for c in chosen): chosen.append(f)
-        if len(chosen) >= n: break
-    chosen.sort(key=lambda f: lines[f["a"]]["start"])
+    def build(allow_mid):
+        fit = [f for f in (_fit(lines, words, c, allow_mid) for c in cands) if f]
+        seen = {(f["a"], f["b"]) for f in fit}
+        for c in heuristic_candidates(lines, words, n):
+            f = _fit(lines, words, c, allow_mid)
+            if f and (f["a"], f["b"]) not in seen: fit.append(f); seen.add((f["a"], f["b"]))
+        return fit
+    fitted = build(False)
+    if not fitted: fitted = build(True)   # last resort: better a clip with a softer start than no clip
+    chosen = _choose(lines, fitted, n)
+    if not used: method = "hook-first heuristic (no AI quota available)"
+    chosen.sort(key=lambda f: f["t0"])
     res = []
     for f in chosen:
         quotes = _pick_quotes(lines, f)
@@ -154,6 +208,7 @@ def pick(lines, n, speaker):
         if not _hook_ok(hook, clip_text):
             hook, ai_hook = f'{speaker} on stream: "{quotes[0].rstrip(".,")}"', False
             if len(quotes) > 1: quotes = quotes[1:]
-        res.append({"t0": lines[f["a"]]["start"], "t1": lines[f["b"]]["end"], "category": f["category"] if f["category"] in ("funny", "educative", "controversial") else "educative",
-                    "hook": hook, "ai_hook": ai_hook, "quotes": quotes, "i0": lines[f["a"]]["i0"], "i1": lines[f["b"]]["i1"]})
+        res.append({"t0": f["t0"], "t1": lines[f["b"]]["end"], "category": f["category"] if f["category"] in ("funny", "educative", "controversial") else "educative",
+                    "hook": hook, "ai_hook": ai_hook, "quotes": quotes, "i0": f["i0"], "i1": lines[f["b"]]["i1"],
+                    "headline": H.headline_from(f["opening"], clip_text, f["headline"]), "opening": f["opening"], "hook_score": f["hook_score"], "why": f["why"]})
     return res, method

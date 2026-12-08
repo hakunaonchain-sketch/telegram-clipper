@@ -22,7 +22,7 @@ def _attach_punct(words, segments):
             for w, t in zip(sw, toks): w["word"] = t; w["_done"] = True
         elif sw:
             m = re.search(r"[.?!,]+$", seg["text"].strip())
-            if m: sw[-1]["word"] += m.group(0)
+            if m and not sw[-1]["word"].endswith(m.group(0)[-1]): sw[-1]["word"] += m.group(0)
             for w in sw: w["_done"] = True
     for w in words: w.pop("_done", None)
 
