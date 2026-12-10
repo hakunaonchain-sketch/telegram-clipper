@@ -1,7 +1,7 @@
 """source video -> transcript -> picked moments -> rendered clips + X captions. emit(kind, **kw) reports progress."""
 import argparse, json, re, shutil, subprocess, sys, traceback
 from pathlib import Path
-from . import transcribe as T, pick as P, render as R, captions as C
+from . import transcribe as T, pick as P, render as R, captions as C, track
 
 def hms(t):
     t = int(round(t)); return f"{t//3600}:{t%3600//60:02d}:{t%60:02d}"
@@ -45,17 +45,34 @@ def run(source, opts, outdir, emit):
         t0 = max(0.0, min(p["t0"], max(prev_end + 0.03, p["t0"] - 0.08)))
         nxt = words[p["i1"] + 1]["start"] if p["i1"] + 1 < len(words) else p["t1"] + 0.3
         t1 = min(max(p["t1"] + 0.05, min(p["t1"] + 0.25, nxt - 0.03)), t0 + 59.5)
-        out = outdir / f"clip{k}-{p['category']}-{opts['ratio'].replace(':', 'x')}.mp4"
-        info = R.render_clip(source, words, t0, t1, out, opts["ratio"], work)
-        if info["size"] > 48 * 1024 * 1024:
-            info = R.render_clip(source, words, t0, t1, out, opts["ratio"], work, crf=26)
-        cap = C.x_caption(p["hook"], opts["speaker"], p["quotes"])
-        res = {"n": k, "category": p["category"], "start": hms(t0 + offset), "end": hms(t1 + offset), "duration": info["duration"], "path": str(out),
-               "size": info["size"], "x_caption": cap, "ai_hook": p["ai_hook"], "ratio": opts["ratio"],
-               "headline": p["headline"], "opening": p["opening"], "hook_score": p["hook_score"]}
-        results.append(res)
-        emit("clip", **res)
-    (outdir / "captions.md").write_text("\n\n---\n\n".join(f"Clip {r['n']} — {r['category']} — source {r['start']}–{r['end']} ({r['duration']:.1f}s)\nHook {r['hook_score']}/100 · headline: {r['headline']}\nOpens: \"{r['opening']}\"\n\n{r['x_caption']}" for r in results))
+        stem = f"clip{k}-{p['category']}"
+        tmp, ln = R.prepare_cut(source, t0, t1, work, stem)
+        try:
+            plans = dict(zip(('9:16', '16:9'), R.make_plans(tmp, t1 - t0)))   # never raises; centre crop / full frame on failure
+            cap = C.x_caption(p["hook"], opts["speaker"], p["quotes"])
+            post = C.post_text(p["hook"], opts["speaker"], p["clip_text"])
+            for ratio in ("9:16", "16:9"):
+                out = outdir / f"{stem}-{ratio.replace(':', 'x')}.mp4"
+                kw = dict(headline=p["headline"], speaker=opts["speaker"], plan=plans[ratio])
+                try:
+                    info = R.render_ratio(tmp, ln, words, t0, t1, out, ratio, work, **kw)
+                    if info["size"] > 48 * 1024 * 1024: info = R.render_ratio(tmp, ln, words, t0, t1, out, ratio, work, crf=26, **kw)
+                except Exception as e:
+                    print(f"render {ratio} failed: {(getattr(e, 'stderr', '') or str(e))[-600:]}", file=sys.stderr, flush=True)
+                    if kw["plan"] and kw["plan"].get("mode") == "tracked":   # tracked crop failed: redo with a centre crop / full frame
+                        kw["plan"] = plans[ratio] = {"mode": "center" if ratio == "9:16" else "full", "keys": None, "info": "tracked render failed, used fallback"}
+                        info = R.render_ratio(tmp, ln, words, t0, t1, out, ratio, work, **kw)
+                    else: raise
+                res = {"n": k, "category": p["category"], "start": hms(t0 + offset), "end": hms(t1 + offset), "duration": info["duration"], "path": str(out),
+                       "size": info["size"], "x_caption": cap, "post_text": post, "ai_hook": p["ai_hook"], "ratio": ratio, "framing": info["framing"], "tracking": plans[ratio].get("info", ""),
+                       "headline": p["headline"], "title_score": p["title_score"], "runner_up": p["runner_up"], "runner_score": p["runner_score"],
+                       "opening": p["opening"], "hook_score": p["hook_score"], "last": ratio == "16:9"}
+                results.append(res)
+                emit("clip", **res)
+        finally:
+            tmp.unlink(missing_ok=True)
+    (outdir / "captions.md").write_text("\n\n---\n\n".join(
+        f"Clip {r['n']} — {r['ratio']} — {r['category']} — source {r['start']}–{r['end']} ({r['duration']:.1f}s, framing: {r['framing']})\nHook {r['hook_score']}/100 · title: {r['headline']} ({r['title_score']}/100) · runner-up: {r['runner_up']} ({r['runner_score']})\nOpens: \"{r['opening']}\"\n\nX caption:\n{r['x_caption']}\n\nTikTok/Shorts/Reels text:\n{r['post_text']}" for r in results))
     shutil.rmtree(work, ignore_errors=True)
     return results
 

@@ -139,4 +139,5 @@ def headline_from(opening, clip_text, proposed=None):
 def tidy(t):
     """Display clean-up only: collapse '..' left by punctuation merging and capitalise the first letter."""
     t = re.sub(r"(?<![.])\.\.(?![.])", ".", t.strip())
+    t = re.sub(r"([?!])\1+", r"\1", t)
     return t[:1].upper() + t[1:]

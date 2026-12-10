@@ -58,14 +58,19 @@ def process():
             def emit(kind, **kw):
                 if kind in ("status", "error"): tg.send_message(chat, kw["text"])
                 elif kind == "clip":
-                    cap = (f"Clip {kw['n']} · {kw['category']} · {kw['duration']:.0f}s · source {kw['start']}–{kw['end']}\n"
-                           f"Hook score {kw['hook_score']}/100\nOn-screen headline: {kw['headline']}\nOpening line: \"{kw['opening']}\"")
+                    label = "9:16 (TikTok/Shorts/Reels)" if kw["ratio"] == "9:16" else "16:9 (X/YouTube)"
+                    cap = (f"Clip {kw['n']}, {label} · {kw['category']} · {kw['duration']:.0f}s · source {kw['start']}–{kw['end']}\n"
+                           f"Title: {kw['headline']} ({kw['title_score']}/100)\nRunner-up: {kw['runner_up'] or 'none'}" + (f" ({kw['runner_score']}/100)" if kw["runner_up"] else "") + "\n"
+                           f"Opening line: \"{kw['opening']}\" · hook score {kw['hook_score']}/100")
                     r = tg.send_video(chat, kw["path"], cap, *((1920, 1080) if kw["ratio"] == "16:9" else (1080, 1920)))
-                    if not r.get("ok"): tg.send_message(chat, f"Clip {kw['n']} rendered but Telegram refused the upload: {r.get('description')}")
-                    note = "" if kw["ai_hook"] else "\n\n(Hook was auto-built from a quote because the AI hook failed a check. Rewrite it if you want.)"
-                    tg.send_message(chat, f"X caption, clip {kw['n']}:\n\n{kw['x_caption']}{note}")
+                    if not r.get("ok"): tg.send_message(chat, f"Clip {kw['n']} {kw['ratio']} rendered but Telegram refused the upload: {r.get('description')}")
+                    if kw["framing"] == "center" and kw.get("tracking") and kw["ratio"] == "9:16": tg.send_message(chat, f"Clip {kw['n']}: couldn't track the speaker ({kw['tracking']}), so the 9:16 uses a centre crop.")
+                    if kw.get("last"):
+                        note = "" if kw["ai_hook"] else "\n\n(Hook was auto-built from a quote because the AI hook failed a check. Rewrite it if you want.)"
+                        tg.send_message(chat, f"Clip {kw['n']} copy (same for both files).\n\nX caption (16:9):\n\n{kw['x_caption']}{note}")
+                        tg.send_message(chat, f"Clip {kw['n']} post text for TikTok/Shorts/Reels (9:16):\n\n{kw['post_text']}")
             res = pipeline.run(src, opts, work / "out", emit)
-            if res: tg.send_message(chat, f"Done. {len(res)} clip(s). Check that each speaker label is right before posting: I don't detect who is talking, I use the name you gave (speaker=…).")
+            if res: tg.send_message(chat, f"Done. {len(res)//2} clip(s), each as 9:16 and 16:9. Check that each speaker label is right before posting: I don't detect who is talking, I use the name you gave (speaker=…).")
         except Exception as e:
             traceback.print_exc()
             tg.send_message(chat, f"Failed: {str(e)[-500:]}")
