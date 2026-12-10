@@ -13,3 +13,9 @@ Research links: help.opus.pro/docs/article/virality-score, marcandrews.com/opusc
 - Pauses over 0.6 s between words are shortened (0.14 s of the original kept each side), only where the audio is really quiet, never more than 20% of a clip. Captions and the face-tracking crop are computed on the trimmed cut so they stay in sync. `trim=off` keeps every pause.
 - The voice gets a light chain before the -14 LUFS pass: 80 Hz high-pass, adaptive light denoise (afftdn), small mud cut and presence lift, 1.5:1 compression. If ffmpeg refuses a step, the bot falls back to the plain cut.
 - The Telegram caption shows the score split into hook, payoff, standalone and finance, plus a one-line reason.
+
+## Look (title card, split screen, captions)
+- The hook title is a black Poppins ExtraBold, all-caps title on a white rounded card (Pillow PNG, `clipper/titlecard.py`), shown for the whole clip, two balanced lines (three only for long titles). 9:16: centred on the frame (type up to 92 px, card up to ~74% wide); if the speaker's chin would sit under the card the crop zooms in up to 1.4x so the face stays above it. 16:9: smaller card in the upper middle, moved just above the captions if a face is up there.
+- Running captions (73 px on 9:16, 65 px on 16:9) show from the first frame, in the safe zone, directly under the card.
+- When two people are reliably in the same frame and both speak, the 9:16 is stacked: left person on top, right person below, card on the seam. Alternating single-person shots keep the normal single tracked crop. `speaker=Host & Guest` adds name tags (top = first name).
+- Baked-in flat bars around the picture (letterbox, pillarbox, padding) are cropped away before anything else. The handle badge and name tags are PNG overlays; no libass opaque boxes are used.

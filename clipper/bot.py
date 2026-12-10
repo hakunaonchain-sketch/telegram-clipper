@@ -8,7 +8,7 @@ from . import tg
 
 JOBS = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "jobs.json"
 HELP = ("Send me a link (YouTube, Google Drive, direct video URL) or a video file under 20 MB.\n\n"
-        "Options in the same message:\n9:16  (default is 16:9)\nclips=4  (1 to 5)\nspeaker=DegenLotus  (name used in captions)\n"
+        "Options in the same message:\n9:16  (default is 16:9)\nclips=4  (1 to 5)\nspeaker=DegenLotus  (name used in captions; speaker=Host & Guest adds name tags in the two-speaker split)\n"
         "len=short | len=medium | len=long  (clip length about 15-30 s, 30-45 s or 45-58 s; default: whatever fits best, up to 58 s)\n"
         "from=20:00 to=45:00  (only look at that part of a long video)\n"
         "trim=off  (keep every pause; by default long pauses are shortened a little)\n\n"
@@ -71,6 +71,7 @@ def process():
                     if len(cap) > 1000: cap = cap[:997] + "…"
                     r = tg.send_video(chat, kw["path"], cap, *((1920, 1080) if kw["ratio"] == "16:9" else (1080, 1920)))
                     if not r.get("ok"): tg.send_message(chat, f"Clip {kw['n']} {kw['ratio']} rendered but Telegram refused the upload: {r.get('description')}")
+                    if kw["framing"] == "split" and kw["ratio"] == "9:16": tg.send_message(chat, f"Clip {kw['n']}: two speakers are in frame, so the 9:16 is stacked (person on the left on top). With speaker=Name1 & Name2, name tags go top = Name1, bottom = Name2: swap the order if they are the wrong way round.")
                     if kw["framing"] == "center" and kw.get("tracking") and kw["ratio"] == "9:16": tg.send_message(chat, f"Clip {kw['n']}: couldn't track the speaker ({kw['tracking']}), so the 9:16 uses a centre crop.")
                     if kw.get("last"):
                         note = "" if kw["ai_hook"] else "\n\n(Hook was auto-built from a quote because the AI hook failed a check. Rewrite it if you want.)"

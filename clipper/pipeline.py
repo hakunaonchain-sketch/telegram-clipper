@@ -48,18 +48,22 @@ def run(source, opts, outdir, emit):
         nxt = words[p["i1"] + 1]["start"] if p["i1"] + 1 < len(words) else p["t1"] + 0.3
         t1 = min(max(p["t1"] + 0.05, min(p["t1"] + 0.25, nxt - 0.03)), t0 + 59.5)
         stem = f"clip{k}-{p['category']}"
+        names = [x.strip() for x in re.split(r"\s*(?:&|\+|/)\s*", opts["speaker"]) if x.strip()]   # speaker=Host & Guest -> name tags in the split layout
+        names = names if len(names) == 2 else None
         cuts = []
         if opts.get("trim", True):   # gentle pause removal: only where the words have a gap AND the audio is really quiet
             try: cuts = TR.plan_cuts(words, t0, t1, TR.silences(source, t0, t1))
             except Exception as e: print(f"pause detection failed, no trimming: {str(e)[-200:]}", file=sys.stderr, flush=True)
         applied = {}
-        tmp, ln = R.prepare_cut(source, t0, t1, work, stem, cuts=cuts, info=applied)
+        try: crop = R.detect_content(source, t0, t1)   # baked-in bars/padding around the picture are cropped away first
+        except Exception as e: crop = None; print(f"bar detection failed: {str(e)[-120:]}", file=sys.stderr, flush=True)
+        tmp, ln = R.prepare_cut(source, t0, t1, work, stem, cuts=cuts, info=applied, crop=crop)
         cuts = applied.get("cuts", [])
         cwords = TR.remap(words, t0, cuts) if cuts else None   # words on the trimmed timeline, so captions stay in sync
         try:
             cdur = R.probe(tmp)[2]
             removed = sum(b - a for a, b in cuts)
-            plans = dict(zip(('9:16', '16:9'), R.make_plans(tmp, cdur)))   # tracking runs on the trimmed cut, so the crop stays in sync   # never raises; centre crop / full frame on failure
+            plans = dict(zip(('9:16', '16:9'), R.make_plans(tmp, cdur, p["headline"], names)))   # tracking runs on the trimmed cut, so the crop stays in sync   # never raises; centre crop / full frame on failure
             cap = C.x_caption(p["hook"], opts["speaker"], p["quotes"])
             post = C.post_text(p["hook"], opts["speaker"], p["clip_text"])
             rw = (cwords, 0.0, cdur) if cwords else (words, t0, t1)   # (words, t0, t1) as render_ratio wants them

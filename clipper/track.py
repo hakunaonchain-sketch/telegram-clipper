@@ -153,6 +153,7 @@ def analyse(video, dur):
         tg = pick_targets(per, dw)
         an["targets"] = [None if v is None or v[0] is None else (v[0] * scale, v[1] * scale, v[2] * scale) for v in tg]
         multi = sum(1 for f in per if len(f) > 1)
+        an["faces"] = [[(f["cx"] * scale, f["cy"] * scale, f["h"] * scale, f["act"]) for f in fs] for fs in per]   # every face per sample, source px
         an.update(ok=True, info=f"{kind}, faces in {seen}/{len(frames)} samples, {multi} with 2+ faces")
         return an
     except Exception as e:
@@ -194,3 +195,49 @@ def crop_x_expr(keys):
         m = len(ts) // 2
         return "(" + tree(ts[:m]) + "+" + tree(ts[m:]) + ")"
     return tree(terms)
+
+
+def detect_split(an, sw, sh, min_share=0.2):
+    """Two distinct speakers in the SAME frame, reliably? -> None or {'A': {'xs','cy','h'}, 'B': {...}, 'ch', 'cw', 'sep', 'why'}; A = left person (top panel), B = right (bottom).
+    Needs: two stable slots (1-D clustering of face x), both present in >= 50% of samples and together in >= 40%, similar size, big enough, apart from each other, and both
+    actually speaking (>= min_share of the mouth activity each). Alternating single-person shots never qualify (the two are never in frame together)."""
+    try:
+        faces = an.get("faces") or []
+        n = len(faces)
+        if not an.get("ok") or n < 8: return None
+        allx = sorted(f[0] for fs in faces for f in fs)
+        if len(allx) < 8: return None
+        c1, c2 = allx[len(allx) // 6], allx[-1 - len(allx) // 6]
+        if c2 - c1 < 0.12 * sw: return None
+        for _ in range(8):   # 1-D k-means, k=2
+            g1 = [x for x in allx if abs(x - c1) <= abs(x - c2)]; g2 = [x for x in allx if abs(x - c1) > abs(x - c2)]
+            if not g1 or not g2: return None
+            c1, c2 = sum(g1) / len(g1), sum(g2) / len(g2)
+        sep = c2 - c1
+        slot = {0: [], 1: []}; act = {0: 0.0, 1: 0.0}
+        xs = {0: [None] * n, 1: [None] * n}
+        ys = {0: [], 1: []}; hs = {0: [], 1: []}
+        for i, fs in enumerate(faces):
+            best = {}
+            for f in fs:
+                k = 0 if abs(f[0] - c1) <= abs(f[0] - c2) else 1
+                if abs(f[0] - (c1, c2)[k]) > 0.45 * sep: continue
+                if k not in best or f[2] > best[k][2]: best[k] = f   # largest face in the slot
+            for k, f in best.items():
+                xs[k][i] = f[0]; ys[k].append(f[1]); hs[k].append(f[2]); act[k] += f[3]
+        pres = {k: sum(v is not None for v in xs[k]) / n for k in (0, 1)}
+        both = sum(1 for i in range(n) if xs[0][i] is not None and xs[1][i] is not None) / n
+        if min(pres.values()) < 0.5 or both < 0.4: return None
+        med = lambda v: sorted(v)[len(v) // 2]
+        h0, h1 = med(hs[0]), med(hs[1])
+        if not (0.5 <= h0 / h1 <= 2.0) or min(h0, h1) < 0.07 * sh or max(h0, h1) > 0.45 * sh: return None
+        tot = act[0] + act[1]
+        if tot <= 0 or min(act[0], act[1]) / tot < min_share: return None
+        fh = (h0 + h1) / 2
+        ch = min(float(sh), max(0.45 * sh, 3.0 * fh)); ch = int(ch // 2 * 2)
+        cw = int(ch * 9 / 8 // 2 * 2)   # panel 1080x960
+        if cw > sw or sep < 0.7 * cw: return None
+        A = {"xs": _median(xs[0]), "cy": med(ys[0]), "h": h0}; B = {"xs": _median(xs[1]), "cy": med(ys[1]), "h": h1}
+        return {"A": A, "B": B, "ch": ch, "cw": cw, "sep": sep, "why": f"two speakers in frame (present {pres[0]:.0%}/{pres[1]:.0%}, together {both:.0%}, speech share {act[0]/tot:.0%}/{act[1]/tot:.0%})"}
+    except Exception as e:
+        log("split detection failed:", repr(e)[:120]); return None
