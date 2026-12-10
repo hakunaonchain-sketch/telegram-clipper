@@ -2,9 +2,11 @@
 all timestamps and quotes come from the real transcript, never from the model. Heuristic fallback if no LLM works."""
 import json, os, re, sys, time
 import requests
-from . import hooks as H
+from . import hooks as H, trim as TR
 
 MAX_S, MIN_S = 58.0, 12.0
+# len=short|medium|long: final clip length in seconds AFTER pause removal (default: unchanged, 12-58 s). Source length is always capped at 58 s.
+LENGTHS = {"short": (15.0, 30.0), "medium": (30.0, 45.0), "long": (45.0, 58.0)}
 GEMINI_MODELS = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite").split(",")
 GROQ_MODELS = os.environ.get("GROQ_LLM_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(",")
 
@@ -59,7 +61,7 @@ def call_groq(prompt, key):
 def _lines_text(lines):
     return "\n".join(f"[{l['id']}] {mmss(l['start'])} {l['text']}" for l in lines)
 
-def llm_candidates(lines, n, speaker):
+def llm_candidates(lines, n, speaker, lo=MIN_S, hi=MAX_S):
     gk, qk = os.environ.get("GEMINI_API_KEY"), os.environ.get("GROQ_API_KEY")
     full = _lines_text(lines)
     cands, used = [], None
@@ -79,7 +81,7 @@ def llm_candidates(lines, n, speaker):
             for ci, ch in enumerate(chunks):
                 if ci and kind == "groq": time.sleep(62)
                 per = min(12, n * 3) if len(chunks) == 1 else max(3, n * 2)
-                j, used = (call_gemini if kind == "gemini" else call_groq)(PROMPT.format(n=per, mn=int(MIN_S), mx=int(MAX_S), speaker=speaker, text=_lines_text(ch)), key)
+                j, used = (call_gemini if kind == "gemini" else call_groq)(PROMPT.format(n=per, mn=int(lo), mx=int(min(MAX_S, hi + 4)), speaker=speaker, text=_lines_text(ch)), key)
                 out += j.get("clips", [])
             if out: return out, used
         except Exception as e:
@@ -97,18 +99,19 @@ def _num(c, k):
     try: v = float(c.get(k)); return max(0.0, min(100.0, v * 10)) if 0 < v <= 10 else None
     except Exception: return None
 
-def _fit(lines, words, c, allow_mid=False):
+def _fit(lines, words, c, allow_mid=False, lo=MIN_S, hi=MAX_S):
     """Validate a proposal against the real transcript, snap the start to a standalone hook sentence (word-level), end on a complete sentence."""
     try: a, b = int(c["start_line"]), int(c["end_line"])
     except Exception: return None
     if not (0 <= a <= b < len(lines)): return None
-    while b > a and (lines[b]["end"] - lines[a]["start"] > MAX_S - 0.4 or not H.TERMINAL.search(lines[b]["text"].strip())): b -= 1
+    eff = lambda t0, t1: TR.effective_duration(words, t0, t1)   # length after pause removal
+    while b > a and (lines[b]["end"] - lines[a]["start"] > MAX_S - 0.4 or eff(lines[a]["start"], lines[b]["end"]) > hi or not H.TERMINAL.search(lines[b]["text"].strip())): b -= 1
     best = None
     for s in range(max(0, a - 2), min(b, a + 4) + 1):   # skip lead-in lines, or pull back 1-2 lines when a clearly stronger hook sentence sits just before
         o = H.opener_info(words, lines, s)
         if o["mid_thought"] and not allow_mid: continue
-        dur = lines[b]["end"] - o["t0"]
-        if dur < MIN_S or dur > MAX_S - 0.4: continue
+        dur = eff(o["t0"], lines[b]["end"])
+        if dur < lo or dur > hi or lines[b]["end"] - o["t0"] > MAX_S - 0.4: continue
         hs, sent, why = H.hook_strength(words, o["i0"])
         opt = hs - 4 * abs(s - a) - (40 if o["mid_thought"] else 0)
         if best is None or opt > best[0]: best = (opt, s, o, hs, sent, why)
@@ -125,10 +128,11 @@ def _fit(lines, words, c, allow_mid=False):
     words_o = sent.split()
     opening = sent if len(words_o) <= 25 else " ".join(words_o[:25]) + "…"
     return {"a": s, "b": b, "i0": o["i0"], "t0": o["t0"], "score": total, "hook_score": int(round(hook)), "opening": H.tidy(opening), "why": why,
+            "parts": {"hook": int(round(hook)), "payoff": int(round(payoff)), "standalone": int(round(stand)), "finance": int(round(fin))}, "total": int(round(max(0, min(100, total)))),
             "category": str(c.get("category", "highlight")).lower(), "hook": str(c.get("hook", "") or "").strip(), "titles": (c.get("titles") if isinstance(c.get("titles"), list) else []) + ([c["headline"]] if c.get("headline") else []),
             "quote_lines": [q for q in c.get("quote_lines", []) if isinstance(q, int) and s <= q <= b], "mid": o["mid_thought"]}
 
-def heuristic_candidates(lines, words, n):
+def heuristic_candidates(lines, words, n, lo=MIN_S, hi=MAX_S, pref=(18, 48)):
     """Hook-first fallback/top-up: every line that opens cleanly on a strong sentence, ended on the last full sentence that fits."""
     out = []
     for i in range(len(lines)):
@@ -138,20 +142,29 @@ def heuristic_candidates(lines, words, n):
         if hs < 50: continue
         j_best = None
         for j in range(i, len(lines)):
-            d = lines[j]["end"] - o["t0"]
-            if d > MAX_S - 0.4: break
-            if d >= 18 and H.TERMINAL.search(lines[j]["text"].strip()) and d <= 48: j_best = j
+            d = TR.effective_duration(words, o["t0"], lines[j]["end"])
+            if lines[j]["end"] - o["t0"] > MAX_S - 0.4 or d > hi: break
+            if d >= pref[0] and H.TERMINAL.search(lines[j]["text"].strip()) and d <= pref[1]: j_best = j
         if j_best is None:
             for j in range(i, len(lines)):
-                d = lines[j]["end"] - o["t0"]
-                if d > MAX_S - 0.4: break
-                if d >= MIN_S and H.TERMINAL.search(lines[j]["text"].strip()): j_best = j
+                d = TR.effective_duration(words, o["t0"], lines[j]["end"])
+                if lines[j]["end"] - o["t0"] > MAX_S - 0.4 or d > hi: break
+                if d >= lo and H.TERMINAL.search(lines[j]["text"].strip()): j_best = j
         if j_best is None: continue
         t = " ".join(l["text"] for l in lines[i:j_best + 1])
         cat = "funny" if len(FUNNY.findall(t)) >= 2 else "controversial" if len(CONTRO.findall(t)) >= 2 else "educative"
         out.append((hs, {"start_line": i, "end_line": j_best, "category": cat}))
     out.sort(key=lambda x: -x[0])
     return [c for _, c in out[:max(12, n * 4)]]
+
+def reason(parts, why, ti=None):
+    """One line: the strongest and the weakest part of the score, plus what makes the hook work."""
+    names = {"hook": "hook", "payoff": "payoff", "standalone": "stands alone", "finance": "finance fit"}
+    hi_k = max(parts, key=parts.get); lo_k = min(parts, key=parts.get)
+    bits = [f"strongest: {names[hi_k]} ({parts[hi_k]})"]
+    if parts[lo_k] < 60 and lo_k != hi_k: bits.append(f"weakest: {names[lo_k]} ({parts[lo_k]})")
+    if why: bits.append("hook has " + ", ".join(why[:2]))
+    return "; ".join(bits)
 
 def _pick_quotes(lines, f):
     ids = f["quote_lines"][:3]
@@ -178,21 +191,23 @@ def _choose(lines, fitted, n):
         if len(chosen) >= n: break
     return chosen
 
-def pick(lines, n, speaker, words=None):
+def pick(lines, n, speaker, words=None, length=None):
     n = max(1, min(int(n), 5))
+    lo, hi = LENGTHS.get(length, (MIN_S, MAX_S))
+    pref = (lo, hi) if length in LENGTHS else (18, 48)
     if words is None:  # offline callers: rebuild a word list from the lines (even spacing inside each line)
         words = []
         for l in lines:
             toks = l["text"].split(); step = (l["end"] - l["start"]) / max(1, len(toks)); l["i0"] = len(words)
             for k, t in enumerate(toks): words.append({"word": t, "start": l["start"] + k * step, "end": l["start"] + (k + 1) * step})
             l["i1"] = len(words) - 1
-    cands, used = llm_candidates(lines, n, speaker)
+    cands, used = llm_candidates(lines, n, speaker, lo, hi)
     method = used or "heuristic (no AI quota available)"
     def build(allow_mid):
-        fit = [f for f in (_fit(lines, words, c, allow_mid) for c in cands) if f]
+        fit = [f for f in (_fit(lines, words, c, allow_mid, lo, hi) for c in cands) if f]
         seen = {(f["a"], f["b"]) for f in fit}
-        for c in heuristic_candidates(lines, words, n):
-            f = _fit(lines, words, c, allow_mid)
+        for c in heuristic_candidates(lines, words, n, lo, hi, pref):
+            f = _fit(lines, words, c, allow_mid, lo, hi)
             if f and (f["a"], f["b"]) not in seen: fit.append(f); seen.add((f["a"], f["b"]))
         return fit
     fitted = build(False)
@@ -214,5 +229,5 @@ def pick(lines, n, speaker, words=None):
             if len(quotes) > 1: quotes = quotes[1:]
         res.append({"t0": f["t0"], "t1": lines[f["b"]]["end"], "category": f["category"] if f["category"] in ("funny", "educative", "controversial") else "educative",
                     "hook": hook, "ai_hook": ai_hook, "quotes": quotes, "clip_text": clip_text, "i0": f["i0"], "i1": lines[f["b"]]["i1"],
-                    "headline": ti["title"], "title_score": ti["title_score"], "runner_up": ti["runner_up"], "runner_score": ti["runner_score"], "title_structure": ti["structure"], "title_source": ti["source"], "opening": f["opening"], "hook_score": f["hook_score"], "why": f["why"]})
+                    "headline": ti["title"], "title_score": ti["title_score"], "runner_up": ti["runner_up"], "runner_score": ti["runner_score"], "title_structure": ti["structure"], "title_source": ti["source"], "opening": f["opening"], "hook_score": f["hook_score"], "why": f["why"], "parts": f["parts"], "total": f["total"], "reason": reason(f["parts"], f["why"], ti)})
     return res, method

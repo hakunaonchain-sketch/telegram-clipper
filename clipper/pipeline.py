@@ -1,7 +1,7 @@
 """source video -> transcript -> picked moments -> rendered clips + X captions. emit(kind, **kw) reports progress."""
 import argparse, json, re, shutil, subprocess, sys, traceback
 from pathlib import Path
-from . import transcribe as T, pick as P, render as R, captions as C, track
+from . import transcribe as T, pick as P, render as R, captions as C, track, trim as TR
 
 def hms(t):
     t = int(round(t)); return f"{t//3600}:{t%3600//60:02d}:{t%60:02d}"
@@ -12,10 +12,12 @@ def parse_time(s):
 
 def parse_options(text):
     """'<link> 9:16 clips=4 speaker=DegenLotus from=20:00 to=45:00'"""
-    o = {"ratio": "16:9", "n": 4, "speaker": "Speaker", "from": None, "to": None}
+    o = {"ratio": "16:9", "n": 4, "speaker": "Speaker", "from": None, "to": None, "len": None, "trim": True}
     if re.search(r"\b9\s*:\s*16\b", text): o["ratio"] = "9:16"
     if m := re.search(r"\b(?:clips?|n)\s*[=:]\s*(\d)", text, re.I): o["n"] = max(1, min(5, int(m.group(1))))
-    if m := re.search(r"speaker\s*[=:]\s*(.+?)(?=\s+(?:clips?|n|from|to|speaker)\s*[=:]|\s+9\s*:\s*16|\s+16\s*:\s*9|$)", text, re.I | re.S): o["speaker"] = m.group(1).strip().strip("\"'") or "Speaker"
+    if m := re.search(r"speaker\s*[=:]\s*(.+?)(?=\s+(?:clips?|n|from|to|speaker|len|length|trim)\s*[=:]|\s+9\s*:\s*16|\s+16\s*:\s*9|$)", text, re.I | re.S): o["speaker"] = m.group(1).strip().strip("\"'") or "Speaker"
+    if m := re.search(r"\b(?:len|length)\s*[=:]\s*(short|medium|long)\b", text, re.I): o["len"] = m.group(1).lower()
+    if re.search(r"\btrim\s*[=:]\s*(off|no|false|0)\b", text, re.I): o["trim"] = False
     for k in ("from", "to"):
         if m := re.search(rf"\b{k}\s*[=:]\s*([\d:.]+)", text, re.I): o[k] = parse_time(m.group(1))
     return o
@@ -34,7 +36,7 @@ def run(source, opts, outdir, emit):
     lines = T.make_lines(words)
     total = words[-1]["end"]
     emit("status", text=f"Transcribed {hms(total)} of speech ({len(words)} words, {engine}). Picking moments…")
-    picks, method = P.pick(lines, opts["n"], opts["speaker"], words)
+    picks, method = P.pick(lines, opts["n"], opts["speaker"], words, opts.get("len"))
     if not picks:
         emit("error", text="I couldn't find a moment of 12 to 58 seconds that opens on a clean, standalone hook sentence and ends on its payoff."); return []
     emit("status", text=f"Picked {len(picks)} moment(s) using {method}. Rendering…")
@@ -46,33 +48,44 @@ def run(source, opts, outdir, emit):
         nxt = words[p["i1"] + 1]["start"] if p["i1"] + 1 < len(words) else p["t1"] + 0.3
         t1 = min(max(p["t1"] + 0.05, min(p["t1"] + 0.25, nxt - 0.03)), t0 + 59.5)
         stem = f"clip{k}-{p['category']}"
-        tmp, ln = R.prepare_cut(source, t0, t1, work, stem)
+        cuts = []
+        if opts.get("trim", True):   # gentle pause removal: only where the words have a gap AND the audio is really quiet
+            try: cuts = TR.plan_cuts(words, t0, t1, TR.silences(source, t0, t1))
+            except Exception as e: print(f"pause detection failed, no trimming: {str(e)[-200:]}", file=sys.stderr, flush=True)
+        applied = {}
+        tmp, ln = R.prepare_cut(source, t0, t1, work, stem, cuts=cuts, info=applied)
+        cuts = applied.get("cuts", [])
+        cwords = TR.remap(words, t0, cuts) if cuts else None   # words on the trimmed timeline, so captions stay in sync
         try:
-            plans = dict(zip(('9:16', '16:9'), R.make_plans(tmp, t1 - t0)))   # never raises; centre crop / full frame on failure
+            cdur = R.probe(tmp)[2]
+            removed = sum(b - a for a, b in cuts)
+            plans = dict(zip(('9:16', '16:9'), R.make_plans(tmp, cdur)))   # tracking runs on the trimmed cut, so the crop stays in sync   # never raises; centre crop / full frame on failure
             cap = C.x_caption(p["hook"], opts["speaker"], p["quotes"])
             post = C.post_text(p["hook"], opts["speaker"], p["clip_text"])
+            rw = (cwords, 0.0, cdur) if cwords else (words, t0, t1)   # (words, t0, t1) as render_ratio wants them
             for ratio in ("9:16", "16:9"):
                 out = outdir / f"{stem}-{ratio.replace(':', 'x')}.mp4"
                 kw = dict(headline=p["headline"], speaker=opts["speaker"], plan=plans[ratio])
                 try:
-                    info = R.render_ratio(tmp, ln, words, t0, t1, out, ratio, work, **kw)
-                    if info["size"] > 48 * 1024 * 1024: info = R.render_ratio(tmp, ln, words, t0, t1, out, ratio, work, crf=26, **kw)
+                    info = R.render_ratio(tmp, ln, *rw, out, ratio, work, **kw)
+                    if info["size"] > 48 * 1024 * 1024: info = R.render_ratio(tmp, ln, *rw, out, ratio, work, crf=26, **kw)
                 except Exception as e:
                     print(f"render {ratio} failed: {(getattr(e, 'stderr', '') or str(e))[-600:]}", file=sys.stderr, flush=True)
                     if kw["plan"] and kw["plan"].get("mode") == "tracked":   # tracked crop failed: redo with a centre crop / full frame
                         kw["plan"] = plans[ratio] = {"mode": "center" if ratio == "9:16" else "full", "keys": None, "info": "tracked render failed, used fallback"}
-                        info = R.render_ratio(tmp, ln, words, t0, t1, out, ratio, work, **kw)
+                        info = R.render_ratio(tmp, ln, *rw, out, ratio, work, **kw)
                     else: raise
                 res = {"n": k, "category": p["category"], "start": hms(t0 + offset), "end": hms(t1 + offset), "duration": info["duration"], "path": str(out),
                        "size": info["size"], "x_caption": cap, "post_text": post, "ai_hook": p["ai_hook"], "ratio": ratio, "framing": info["framing"], "tracking": plans[ratio].get("info", ""),
                        "headline": p["headline"], "title_score": p["title_score"], "runner_up": p["runner_up"], "runner_score": p["runner_score"],
-                       "opening": p["opening"], "hook_score": p["hook_score"], "last": ratio == "16:9"}
+                       "opening": p["opening"], "hook_score": p["hook_score"], "parts": p["parts"], "total": p["total"], "reason": p["reason"],
+                       "source_len": t1 - t0, "trimmed": removed, "voice": bool(applied.get("voice")), "last": ratio == "16:9"}
                 results.append(res)
                 emit("clip", **res)
         finally:
             tmp.unlink(missing_ok=True)
     (outdir / "captions.md").write_text("\n\n---\n\n".join(
-        f"Clip {r['n']} — {r['ratio']} — {r['category']} — source {r['start']}–{r['end']} ({r['duration']:.1f}s, framing: {r['framing']})\nHook {r['hook_score']}/100 · title: {r['headline']} ({r['title_score']}/100) · runner-up: {r['runner_up']} ({r['runner_score']})\nOpens: \"{r['opening']}\"\n\nX caption:\n{r['x_caption']}\n\nTikTok/Shorts/Reels text:\n{r['post_text']}" for r in results))
+        f"Clip {r['n']} — {r['ratio']} — {r['category']} — source {r['start']}–{r['end']} ({r['duration']:.1f}s, framing: {r['framing']})\nScore {r['total']}/100 (hook {r['parts']['hook']}, payoff {r['parts']['payoff']}, standalone {r['parts']['standalone']}, finance {r['parts']['finance']}) — {r['reason']}\nLength {r['duration']:.1f}s (source {r['source_len']:.1f}s, {r['trimmed']:.1f}s of pauses removed) · voice clean-up {'on' if r['voice'] else 'off'}\nTitle: {r['headline']} ({r['title_score']}/100) · runner-up: {r['runner_up']} ({r['runner_score']})\nOpens: \"{r['opening']}\"\n\nX caption:\n{r['x_caption']}\n\nTikTok/Shorts/Reels text:\n{r['post_text']}" for r in results))
     shutil.rmtree(work, ignore_errors=True)
     return results
 

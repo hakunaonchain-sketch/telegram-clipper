@@ -33,7 +33,7 @@ fake = [
     {"start_line": 6, "end_line": 7, "category": "educative", "hook_strength": 9, "payoff": 9, "standalone": 9, "finance": 9, "hook": "x", "headline": "x"},   # anaphoric/too short -> rejected
     {"start_line": 2, "end_line": 5, "category": "educative", "hook_strength": 8, "payoff": 8, "standalone": 8, "finance": 9, "hook": "Speaker says 999 dollars", "headline": "bad 999 number headline here today"},  # invented number in hook/headline
     {"start_line": 900, "end_line": 905}]                                            # out of range
-pick.llm_candidates = lambda l, n, s: (fake, "fake")
+pick.llm_candidates = lambda l, n, s, *a: (fake, "fake")
 res, m = pick.pick(lines, 3, "Speaker", words)
 assert res, "no picks"
 for r in res:
@@ -52,4 +52,26 @@ assert not any("999" in r["hook"] or "999" in r["headline"] for r in res), "inve
 # filler / mid-thought detectors
 assert H.strip_filler("Yeah so the Fed raised rates".split()) == 2
 assert H.MID_THOUGHT.match("And the reason is") and H.MID_THOUGHT.match("Because it") and H.LEADIN.match("Here's how he did it")
+
+# score breakdown + one-line reason
+for r in res:
+    assert set(r["parts"]) == {"hook", "payoff", "standalone", "finance"} and all(0 <= v <= 100 for v in r["parts"].values()), r["parts"]
+    assert 0 <= r["total"] <= 100 and r["reason"] and "\n" not in r["reason"], r["reason"]
+# len= modes: every pick's length (after pause removal) stays inside the requested range, source stays under 58 s
+from clipper import trim
+for mode, (lo, hi) in pick.LENGTHS.items():
+    rr, _ = pick.pick(lines, 3, "Speaker", words, length=mode)
+    for r in rr:
+        assert lo - 0.5 <= trim.effective_duration(words, r["t0"], r["t1"]) <= hi + 0.5 and r["t1"] - r["t0"] < 58, (mode, r["t0"], r["t1"])
+# pause trimming: cuts only inside long word gaps, keep padding, never touch words, remap stays consistent
+W = [{"word": "a", "start": 0.0, "end": 0.5}, {"word": "b", "start": 1.5, "end": 2.0}, {"word": "c", "start": 2.1, "end": 3.0}, {"word": "d", "start": 3.1, "end": 4.0}, {"word": "e", "start": 4.1, "end": 5.0}, {"word": "f", "start": 5.1, "end": 6.0}]
+cuts = trim.plan_cuts(W, 0, 6.2)
+assert len(cuts) == 1 and abs(cuts[0][0] - (0.5 + trim.PAD)) < 1e-6 and abs(cuts[0][1] - (1.5 - trim.PAD)) < 1e-6, cuts
+assert trim.plan_cuts(W, 0, 6.2, quiet=[(0.0, 0.4)]) == []                   # audio not quiet there -> no cut
+assert trim.plan_cuts([{"word": "a", "start": 0, "end": .5}, {"word": "b", "start": 1.0, "end": 1.5}], 0, 2) == []   # 0.5 s gap: below threshold
+big = [{"word": "a", "start": 0, "end": 1}, {"word": "b", "start": 4, "end": 5}, {"word": "c", "start": 8, "end": 9}]
+assert sum(b - a for a, b in trim.plan_cuts(big, 0, 9)) <= 9 * trim.MAX_SHARE + 1e-6   # never over-chops
+R2 = trim.remap(W, 0, cuts)
+assert abs(R2[1]["start"] - (W[1]["start"] - (cuts[0][1] - cuts[0][0]))) < 1e-6 and R2[0]["start"] == 0
+segs = trim.segments(6.2, cuts); assert abs(sum(b - a for a, b in segs) - (6.2 - (cuts[0][1] - cuts[0][0]))) < 1e-6
 print("OK", m)

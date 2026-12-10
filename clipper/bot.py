@@ -9,8 +9,10 @@ from . import tg
 JOBS = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "jobs.json"
 HELP = ("Send me a link (YouTube, Google Drive, direct video URL) or a video file under 20 MB.\n\n"
         "Options in the same message:\n9:16  (default is 16:9)\nclips=4  (1 to 5)\nspeaker=DegenLotus  (name used in captions)\n"
-        "from=20:00 to=45:00  (only look at that part of a long video)\n\n"
-        "Example:\nhttps://drive.google.com/... 9:16 clips=4 speaker=DegenLotus\n\n"
+        "len=short | len=medium | len=long  (clip length about 15-30 s, 30-45 s or 45-58 s; default: whatever fits best, up to 58 s)\n"
+        "from=20:00 to=45:00  (only look at that part of a long video)\n"
+        "trim=off  (keep every pause; by default long pauses are shortened a little)\n\n"
+        "Example:\nhttps://drive.google.com/... 9:16 clips=4 len=short speaker=DegenLotus\n\n"
         "Replies take about 5 to 15 minutes because I run on free servers. Telegram bots can't download files over 20 MB, so for bigger files upload to Google Drive (share: anyone with the link) and send me the link.")
 
 def set_output(k, v):
@@ -59,9 +61,14 @@ def process():
                 if kind in ("status", "error"): tg.send_message(chat, kw["text"])
                 elif kind == "clip":
                     label = "9:16 (TikTok/Shorts/Reels)" if kw["ratio"] == "9:16" else "16:9 (X/YouTube)"
-                    cap = (f"Clip {kw['n']}, {label} · {kw['category']} · {kw['duration']:.0f}s · source {kw['start']}–{kw['end']}\n"
+                    pt = kw["parts"]
+                    trimmed = f" · {kw['trimmed']:.1f}s of pauses removed" if kw.get("trimmed", 0) >= 0.2 else ""
+                    cap = (f"Clip {kw['n']}, {label} · {kw['category']} · {kw['duration']:.0f}s{trimmed} · source {kw['start']}–{kw['end']}\n"
+                           f"Score {kw['total']}/100: hook {pt['hook']} · payoff {pt['payoff']} · standalone {pt['standalone']} · finance {pt['finance']}\n"
+                           f"Why: {kw['reason']}\n"
                            f"Title: {kw['headline']} ({kw['title_score']}/100)\nRunner-up: {kw['runner_up'] or 'none'}" + (f" ({kw['runner_score']}/100)" if kw["runner_up"] else "") + "\n"
-                           f"Opening line: \"{kw['opening']}\" · hook score {kw['hook_score']}/100")
+                           f"Opening line: \"{kw['opening']}\"")
+                    if len(cap) > 1000: cap = cap[:997] + "…"
                     r = tg.send_video(chat, kw["path"], cap, *((1920, 1080) if kw["ratio"] == "16:9" else (1080, 1920)))
                     if not r.get("ok"): tg.send_message(chat, f"Clip {kw['n']} {kw['ratio']} rendered but Telegram refused the upload: {r.get('description')}")
                     if kw["framing"] == "center" and kw.get("tracking") and kw["ratio"] == "9:16": tg.send_message(chat, f"Clip {kw['n']}: couldn't track the speaker ({kw['tracking']}), so the 9:16 uses a centre crop.")

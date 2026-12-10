@@ -18,3 +18,11 @@ jobs = json.load(open(bot.JOBS))
 assert [j["file_id"] for j in jobs] == [None, "b"] and confirmed == [None, 7], (jobs, confirmed)
 for s in sent: print(s)
 print("OK jobs:", jobs)
+from clipper import pipeline
+o = pipeline.parse_options("https://x 9:16 clips=2 speaker=Planet Money len=short trim=off")
+assert (o["len"], o["trim"], o["speaker"], o["n"], o["ratio"]) == ("short", False, "Planet Money", 2, "9:16"), o
+o = pipeline.parse_options("https://x speaker=Jo Smith length=Long")
+assert (o["len"], o["trim"], o["speaker"]) == ("long", True, "Jo Smith"), o
+assert pipeline.parse_options("https://x")["len"] is None
+assert "len=short" in bot.HELP and "trim=off" in bot.HELP
+print("OK options")

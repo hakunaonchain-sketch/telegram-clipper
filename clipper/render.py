@@ -175,19 +175,49 @@ def clip_words(all_words, t0, t1):
         if w["end"] <= w["start"]: w["end"] = w["start"] + 0.1
     return out
 
-def prepare_cut(source, t0, t1, workdir, stem):
-    """Cut once at source quality and measure loudness once; both aspect ratios reuse it."""
+# Gentle voice clean-up (before loudnorm): rumble cut, adaptive light denoise, a touch less mud and a touch more presence, mild 1.5:1 compression.
+VOICE_CHAIN = ("highpass=f=80,afftdn=nr=8:nf=-48:tn=1,equalizer=f=250:t=q:w=1:g=-1.2,equalizer=f=3200:t=q:w=1:g=1.6,"
+               "acompressor=threshold=0.126:ratio=1.5:attack=25:release=350:makeup=1.1:knee=5")   # threshold 0.126 = -18 dBFS
+
+def _cut_graph(cuts, dur, voice):
+    """filter_complex text: keep the segments between the removed pauses (video+audio, 12 ms audio fades at each join), then the voice chain."""
+    from . import trim
+    segs = trim.segments(dur, cuts) if cuts else [(0.0, dur)]
+    parts, ins = [], ""
+    fd = 0.012
+    for k, (a, b) in enumerate(segs):
+        parts.append(f"[0:v]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[v{k}]")
+        fade = f",afade=t=in:d={fd}" + f",afade=t=out:st={max(0.0, b - a - fd):.3f}:d={fd}" if len(segs) > 1 else ""
+        parts.append(f"[0:a]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS{fade}[a{k}]")
+        ins += f"[v{k}][a{k}]"
+    parts.append(f"{ins}concat=n={len(segs)}:v=1:a=1[vc][ac]")
+    parts.append(f"[ac]{VOICE_CHAIN}[ao]" if voice else "[ac]anull[ao]")
+    return ";".join(parts)
+
+def prepare_cut(source, t0, t1, workdir, stem, cuts=None, voice=True, info=None):
+    """Cut once at source quality (optionally dropping the `cuts` pauses, given in seconds relative to t0, and cleaning the voice) and measure loudness once;
+    both aspect ratios reuse it. Each optional step falls back to the plain cut if ffmpeg refuses it."""
     workdir = Path(workdir); workdir.mkdir(parents=True, exist_ok=True)
     tmp = workdir / f"{stem}-tmp.mkv"
-    run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{t0:.3f}", "-to", f"{t1:.3f}", "-i", str(source),
-         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
-         "-pix_fmt", "yuv420p", "-avoid_negative_ts", "make_zero", str(tmp)])
+    base = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{t0:.3f}", "-to", f"{t1:.3f}", "-i", str(source)]
+    enc = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", "-pix_fmt", "yuv420p", "-avoid_negative_ts", "make_zero", str(tmp)]
+    done = {"cuts": [], "voice": False}
+    for use_cuts, use_voice in ((bool(cuts), voice), (False, voice), (bool(cuts), False), (False, False)):
+        if not use_cuts and not use_voice:
+            run(base + enc); break
+        gs = workdir / f"{stem}-cut.filter"; gs.write_text(_cut_graph(cuts if use_cuts else None, t1 - t0, use_voice))
+        try:
+            run(base + ["-filter_complex_script", str(gs), "-map", "[vc]", "-map", "[ao]"] + enc)
+            done = {"cuts": list(cuts) if use_cuts else [], "voice": use_voice}; break
+        except subprocess.CalledProcessError as e:
+            print(f"cut step failed (cuts={use_cuts}, voice={use_voice}): {(e.stderr or '')[-300:]}", file=sys.stderr, flush=True)
     p = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(tmp), "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
                        check=True, capture_output=True, text=True)
     m = re.search(r"\{[^{}]*input_i[^{}]*\}", p.stderr, re.S)
     meas = json.loads(m.group(0))
     ln = (f"loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={meas['input_i']}:measured_TP={meas['input_tp']}:measured_LRA={meas['input_lra']}"
           f":measured_thresh={meas['input_thresh']}:offset={meas['target_offset']}:linear=true")
+    if info is not None: info.update(done)   # what was actually applied
     return tmp, ln
 
 BLUR_FIT = ("[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30:5,eq=brightness=-0.12[bg];"
