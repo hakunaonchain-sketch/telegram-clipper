@@ -11,9 +11,21 @@ HELP = ("Send me a link (YouTube, Google Drive, direct video URL) or a video fil
         "Options in the same message:\n9:16  (default is 16:9)\nclips=4  (1 to 5)\nspeaker=DegenLotus  (name used in captions; speaker=Host & Guest adds name tags in the two-speaker split)\n"
         "len=short | len=medium | len=long  (clip length about 15-30 s, 30-45 s or 45-58 s; default: whatever fits best, up to 58 s)\n"
         "from=20:00 to=45:00  (only look at that part of a long video)\n"
-        "trim=off  (keep every pause; by default long pauses are shortened a little)\n\n"
-        "Example:\nhttps://drive.google.com/... 9:16 clips=4 len=short speaker=DegenLotus\n\n"
+        "trim=off  (keep every pause; by default long pauses are shortened a little)\n"
+        "raw  (or nocap)  RAW MODE: no captions, no hook text, no name tags, nothing on screen. Dead air and um/uh are cut out between words with soft audio fades, "
+        "clips end on the payoff, and after the videos I send the exact transcript of the final cut (a .txt file if it is long). Add 'badge' to keep the small @hakuna_clips badge. "
+        "Still both 16:9 and 9:16, face-tracked.\n\n"
+        "Examples:\nhttps://drive.google.com/... 9:16 clips=4 len=short speaker=DegenLotus\nhttps://youtu.be/... raw clips=3\n\n"
         "Replies take about 5 to 15 minutes because I run on free servers. Telegram bots can't download files over 20 MB, so for bigger files upload to Google Drive (share: anyone with the link) and send me the link.")
+
+def send_transcript(chat, kw):
+    """Transcript of the final cut: a message if it fits in one (4096 characters), else a .txt file."""
+    head, text = f"Clip {kw['n']} transcript (exact words heard, tidied for spacing, punctuation and capitals):", (kw.get("transcript") or "").strip()
+    if not text: tg.send_message(chat, f"Clip {kw['n']}: no speech was recognised in the final cut, so there is no transcript."); return
+    if len(head) + 2 + len(text) <= 4096: tg.api("sendMessage", chat_id=chat, text=f"{head}\n\n{text}"); return
+    f = Path(tempfile.mkdtemp()) / f"clip{kw['n']}-transcript.txt"; f.write_text(text + "\n")
+    r = tg.send_document(chat, f, head)
+    if not r.get("ok"): tg.send_message(chat, text)   # upload refused: fall back to plain messages (split at 4000)
 
 def set_output(k, v):
     if os.environ.get("GITHUB_OUTPUT"):
@@ -61,6 +73,12 @@ def process():
                 if kind in ("status", "error"): tg.send_message(chat, kw["text"])
                 elif kind == "clip":
                     label = "9:16 (TikTok/Shorts/Reels)" if kw["ratio"] == "9:16" else "16:9 (X/YouTube)"
+                    if kw.get("raw"):   # raw mode: video with nothing on screen, then the plain transcript
+                        cut = f" · {kw['trimmed']:.1f}s of dead air/filler cut" if kw.get("trimmed", 0) >= 0.2 else ""
+                        r = tg.send_video(chat, kw["path"], f"Clip {kw['n']}, {label} · raw · {kw['duration']:.0f}s{cut} · source {kw['start']}–{kw['end']}", *((1920, 1080) if kw["ratio"] == "16:9" else (1080, 1920)))
+                        if not r.get("ok"): tg.send_message(chat, f"Clip {kw['n']} {kw['ratio']} rendered but Telegram refused the upload: {r.get('description')}")
+                        if kw.get("last"): send_transcript(chat, kw)
+                        return
                     pt = kw["parts"]
                     trimmed = f" · {kw['trimmed']:.1f}s of pauses removed" if kw.get("trimmed", 0) >= 0.2 else ""
                     cap = (f"Clip {kw['n']}, {label} · {kw['category']} · {kw['duration']:.0f}s{trimmed} · source {kw['start']}–{kw['end']}\n"
@@ -78,7 +96,8 @@ def process():
                         tg.send_message(chat, f"Clip {kw['n']} copy (same for both files).\n\nX caption (16:9):\n\n{kw['x_caption']}{note}")
                         tg.send_message(chat, f"Clip {kw['n']} post text for TikTok/Shorts/Reels (9:16):\n\n{kw['post_text']}")
             res = pipeline.run(src, opts, work / "out", emit)
-            if res: tg.send_message(chat, f"Done. {len(res)//2} clip(s), each as 9:16 and 16:9. Check that each speaker label is right before posting: I don't detect who is talking, I use the name you gave (speaker=…).")
+            if res and opts.get("raw"): tg.send_message(chat, f"Done. {len(res)//2} raw clip(s), each as 9:16 and 16:9, no captions. Transcript follows each clip.")
+            elif res: tg.send_message(chat, f"Done. {len(res)//2} clip(s), each as 9:16 and 16:9. Check that each speaker label is right before posting: I don't detect who is talking, I use the name you gave (speaker=…).")
         except Exception as e:
             traceback.print_exc()
             tg.send_message(chat, f"Failed: {str(e)[-500:]}")

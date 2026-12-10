@@ -185,12 +185,11 @@ def detect_content(source, t0, t1):
         if any(st.size and float(st.std()) > 4.0 for st in strips): return None
     return f"{w}:{h}:{x0 // 2 * 2}:{y0 // 2 * 2}"
 
-def _cut_graph(cuts, dur, voice, crop=None):
+def _cut_graph(cuts, dur, voice, crop=None, fd=0.012):
     """filter_complex text: keep the segments between the removed pauses (video+audio, 12 ms audio fades at each join), then the voice chain."""
     from . import trim
     segs = trim.segments(dur, cuts) if cuts else [(0.0, dur)]
     parts, ins = [], ""
-    fd = 0.012
     for k, (a, b) in enumerate(segs):
         parts.append(f"[0:v]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[v{k}]")
         fade = f",afade=t=in:d={fd}" + f",afade=t=out:st={max(0.0, b - a - fd):.3f}:d={fd}" if len(segs) > 1 else ""
@@ -201,7 +200,7 @@ def _cut_graph(cuts, dur, voice, crop=None):
     parts.append(f"[ac]{VOICE_CHAIN}[ao]" if voice else "[ac]anull[ao]")
     return ";".join(parts)
 
-def prepare_cut(source, t0, t1, workdir, stem, cuts=None, voice=True, info=None, crop=None):
+def prepare_cut(source, t0, t1, workdir, stem, cuts=None, voice=True, info=None, crop=None, fade=0.012):
     """Cut once at source quality (optionally dropping the `cuts` pauses, given in seconds relative to t0, and cleaning the voice) and measure loudness once;
     both aspect ratios reuse it. Each optional step falls back to the plain cut if ffmpeg refuses it."""
     workdir = Path(workdir); workdir.mkdir(parents=True, exist_ok=True)
@@ -212,7 +211,7 @@ def prepare_cut(source, t0, t1, workdir, stem, cuts=None, voice=True, info=None,
     for use_cuts, use_voice in ((bool(cuts), voice), (False, voice), (bool(cuts), False), (False, False)):
         if not use_cuts and not use_voice:
             run(base + (["-vf", f"crop={crop}"] if crop else []) + enc); break
-        gs = workdir / f"{stem}-cut.filter"; gs.write_text(_cut_graph(cuts if use_cuts else None, t1 - t0, use_voice, crop))
+        gs = workdir / f"{stem}-cut.filter"; gs.write_text(_cut_graph(cuts if use_cuts else None, t1 - t0, use_voice, crop, fade))
         try:
             run(base + ["-filter_complex_script", str(gs), "-map", "[vc]", "-map", "[ao]"] + enc)
             done = {"cuts": list(cuts) if use_cuts else [], "voice": use_voice}; break
@@ -249,9 +248,9 @@ def cap_slot_9x16(face, sh):
 SCALE_FLAGS = "bicubic"
 X264 = ["-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-pix_fmt", "yuv420p"]
 
-def render_ratio(tmp, ln, all_words, t0, t1, out_path, ratio, workdir, headline="", speaker="", plan=None, crf=19):
+def render_ratio(tmp, ln, all_words, t0, t1, out_path, ratio, workdir, headline="", speaker="", plan=None, crf=19, raw=False, badge=False):
     """Render one aspect ratio from the prepared cut. 9:16: speaker-following crop (plan from make_plans), a two-speaker stack, or a centre crop; 16:9: wide.
-    `headline` is kept for compatibility and ignored: there is no on-screen title any more."""
+    `headline` is kept for compatibility and ignored: there is no on-screen title any more. raw=True: no subtitles, no name tags, no on-screen words at all (the badge only if badge=True)."""
     L0 = LAYOUTS[ratio]; plan = plan or {}
     out_path = Path(out_path); workdir = Path(workdir)
     stem = out_path.stem
@@ -281,11 +280,13 @@ def render_ratio(tmp, ln, all_words, t0, t1, out_path, ratio, workdir, headline=
         if abs(sw / sh - L0.W / L0.H) < 0.02: base = f"[0:v]scale={L0.W}:{L0.H}:flags={SCALE_FLAGS},setsar=1[base]"
         else: base = BLUR_FIT.format(W=L0.W, H=L0.H) + "[base]"
         if ratio == "9:16": L = replace(L0, cap_y=cap_slot_9x16(None, None))
-    write_ass(ass, phrases_1to3(clip_words(all_words, t0, t1), L), dur, L, speaker, labels)
+    if raw: labels = None
+    else: write_ass(ass, phrases_1to3(clip_words(all_words, t0, t1), L), dur, L, speaker, labels)
     sub = f"subtitles='{q(ass)}':fontsdir='{q(FONTS)}'"
     ovs = []   # PNG overlays (png, x, y) shown for the whole clip: @hakuna_clips badge, name tags
     try:
-        b = lbl.make_label("@hakuna_clips", workdir / f"{stem}-badge.png", L.tag_size); ovs.append((b["path"], L.tag_x, L.tag_y))
+        if not raw or badge:
+            b = lbl.make_label("@hakuna_clips", workdir / f"{stem}-badge.png", L.tag_size); ovs.append((b["path"], L.tag_x, L.tag_y))
         for k, (text, x, y) in enumerate(labels or []):
             t = lbl.make_label(text, workdir / f"{stem}-name{k}.png", int(L.tag_size * 0.95)); ovs.append((t["path"], x, y))
     except Exception as e: print(f"label overlay failed: {type(e).__name__}: {str(e)[:100]}", file=sys.stderr, flush=True)
@@ -293,7 +294,7 @@ def render_ratio(tmp, ln, all_words, t0, t1, out_path, ratio, workdir, headline=
     for k, (png, x, y) in enumerate(ovs, 1):
         inputs += ["-loop", "1", "-t", f"{dur + 0.5:.2f}", "-i", png]
         chain += f";[{last}][{k}:v]overlay=x={x}:y={y}:format=auto[o{k}]"; last = f"o{k}"
-    graph = f"{chain};[{last}]{sub}[v]"
+    graph = f"{chain};[{last}]null[v]" if raw else f"{chain};[{last}]{sub}[v]"
     gs.write_text(graph)
     run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + inputs + ["-filter_complex_script", str(gs), "-map", "[v]", "-map", "0:a",
          "-af", ln] + X264 + ["-crf", str(crf), "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest", str(out_path)])

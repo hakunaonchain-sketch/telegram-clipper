@@ -24,3 +24,6 @@ There is no on-screen title any more: the hook lives in the message and the post
 
 ## Speed
 Both outputs of a clip render at the same time; x264 `veryfast` at CRF 19; Whisper chunks upload in parallel; the pick call no longer writes titles (a second small call does, only for the chosen clips); a static ffmpeg build is downloaded (about 3 s) instead of apt (about 30 s), with apt as the fallback, while pip installs in parallel. Actions: "Run workflow" has a `warm_install` switch that runs the install steps so you can time them.
+
+## Raw mode (`raw` or `nocap`)
+Add `raw` (or `nocap`) to the message, e.g. `https://youtu.be/... raw clips=3`. Same picking of payoff-ending moments, but: no subtitles, no hook text, no name tags, no badge (add `badge` to keep @hakuna_clips). Dead air over 0.45 s is cut to 120 ms of breath room each side, only between words and only where the audio is measured quiet; standalone um/uh/hmm of 0.2 s+ are cut; every join has a 30 ms audio fade; clips start about 120 ms before and end about 150 ms after the first and last word. Both 16:9 and face-tracked 9:16 are sent, then the exact transcript of the final cut as a message (a .txt file over 4096 characters): the words Whisper heard, only spacing, punctuation and capitals tidied, a paragraph at each long pause, no speaker labels (no diarization). The captioned mode is unchanged.

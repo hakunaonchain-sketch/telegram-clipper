@@ -236,7 +236,7 @@ def hook_options(texts, speaker):
             log("hook options failed:", repr(e)[:200])
     return {}
 
-def pick(lines, n, speaker, words=None, length=None):
+def pick(lines, n, speaker, words=None, length=None, hooks=True):
     n = max(1, min(int(n), 5))
     lo, hi = LENGTHS.get(length, (MIN_S, MAX_S))
     pref = (lo, hi) if length in LENGTHS else (18, 48)
@@ -263,7 +263,7 @@ def pick(lines, n, speaker, words=None, length=None):
     res = []
     from . import titles as TT
     ctexts = [" ".join(l["text"] for l in lines[f["a"]:f["b"] + 1]) for f in chosen]
-    hk = hook_options(ctexts, speaker) if chosen else {}
+    hk = hook_options(ctexts, speaker) if chosen and hooks else {}
     tinfo = TT.assign([{"clip_text": ctexts[i], "tail_text": " ".join(l["text"] for l in lines[max(f["a"], f["b"] - 1):f["b"] + 1]),
                         "model_options": hk.get(i, {}).get("options"), "opening": f["opening"]} for i, f in enumerate(chosen)])
     for ci, (f, ti) in enumerate(zip(chosen, tinfo)):

@@ -2,7 +2,7 @@
 import argparse, json, re, shutil, subprocess, sys, traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from . import transcribe as T, pick as P, render as R, captions as C, track, trim as TR
+from . import transcribe as T, pick as P, render as R, captions as C, track, trim as TR, transcript as TS
 
 def hms(t):
     t = int(round(t)); return f"{t//3600}:{t%3600//60:02d}:{t%60:02d}"
@@ -13,12 +13,14 @@ def parse_time(s):
 
 def parse_options(text):
     """'<link> 9:16 clips=4 speaker=DegenLotus from=20:00 to=45:00'"""
-    o = {"ratio": "16:9", "n": 4, "speaker": "Speaker", "from": None, "to": None, "len": None, "trim": True}
+    o = {"ratio": "16:9", "n": 4, "speaker": "Speaker", "from": None, "to": None, "len": None, "trim": True, "raw": False, "badge": False}
     if re.search(r"\b9\s*:\s*16\b", text): o["ratio"] = "9:16"
     if m := re.search(r"\b(?:clips?|n)\s*[=:]\s*(\d)", text, re.I): o["n"] = max(1, min(5, int(m.group(1))))
-    if m := re.search(r"speaker\s*[=:]\s*(.+?)(?=\s+(?:clips?|n|from|to|speaker|len|length|trim)\s*[=:]|\s+9\s*:\s*16|\s+16\s*:\s*9|$)", text, re.I | re.S): o["speaker"] = m.group(1).strip().strip("\"'") or "Speaker"
+    if m := re.search(r"speaker\s*[=:]\s*(.+?)(?=\s+(?:clips?|n|from|to|speaker|len|length|trim|badge)\s*[=:]|\s+(?:raw|nocap|nocaps|no-cap)\b|\s+badge\b|\s+9\s*:\s*16|\s+16\s*:\s*9|$)", text, re.I | re.S): o["speaker"] = m.group(1).strip().strip("\"'") or "Speaker"
     if m := re.search(r"\b(?:len|length)\s*[=:]\s*(short|medium|long)\b", text, re.I): o["len"] = m.group(1).lower()
     if re.search(r"\btrim\s*[=:]\s*(off|no|false|0)\b", text, re.I): o["trim"] = False
+    if re.search(r"\b(?:raw|nocaps?|no-caps?)\b", text, re.I): o["raw"] = True          # no captions, no on-screen text; tighter cuts; transcript sent as text
+    if re.search(r"\bbadge\b(?!\s*[=:]\s*(?:off|no|false|0)\b)", text, re.I): o["badge"] = True   # raw mode only: keep the small @hakuna_clips badge
     for k in ("from", "to"):
         if m := re.search(rf"\b{k}\s*[=:]\s*([\d:.]+)", text, re.I): o[k] = parse_time(m.group(1))
     return o
@@ -32,12 +34,13 @@ def run(source, opts, outdir, emit):
         cut = work / "section.mp4"
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", str(a)] + (["-t", str(b - a)] if b else []) + ["-i", str(source), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-c:a", "aac", "-b:a", "160k", str(cut)]
         subprocess.run(cmd, check=True); source, offset = cut, a
+    raw = bool(opts.get("raw"))
     emit("status", text="Transcribing…")
     words, engine = T.transcribe(source, work)
     lines = T.make_lines(words)
     total = words[-1]["end"]
     emit("status", text=f"Transcribed {hms(total)} of speech ({len(words)} words, {engine}). Picking moments…")
-    picks, method = P.pick(lines, opts["n"], opts["speaker"], words, opts.get("len"))
+    picks, method = P.pick(lines, opts["n"], opts["speaker"], words, opts.get("len"), hooks=not raw)
     if not picks:
         emit("error", text="I couldn't find a moment of 12 to 58 seconds that opens on a clean, standalone hook sentence and ends on its payoff."); return []
     emit("status", text=f"Picked {len(picks)} moment(s) using {method}. Rendering…")
@@ -45,20 +48,23 @@ def run(source, opts, outdir, emit):
     for k, p in enumerate(picks, 1):
         # word-level cut: start just before the hook word, end just after the last word, never clipping into a neighbouring word
         prev_end = words[p["i0"] - 1]["end"] if p["i0"] > 0 else 0.0
-        t0 = max(0.0, min(p["t0"], max(prev_end + 0.03, p["t0"] - 0.08)))
+        t0 = max(0.0, min(p["t0"], max(prev_end + 0.03, p["t0"] - (0.12 if raw else 0.08))))
         nxt = words[p["i1"] + 1]["start"] if p["i1"] + 1 < len(words) else p["t1"] + 0.3
-        t1 = min(max(p["t1"] + 0.05, min(p["t1"] + 0.25, nxt - 0.03)), t0 + 59.5)
+        t1 = min(max(p["t1"] + 0.05, min(p["t1"] + (0.15 if raw else 0.25), nxt - 0.03)), t0 + 59.5)
         stem = f"clip{k}-{p['category']}"
         names = [x.strip() for x in re.split(r"\s*(?:&|\+|/)\s*", opts["speaker"]) if x.strip()]   # speaker=Host & Guest -> name tags in the split layout
-        names = names if len(names) == 2 else None
+        names = names if len(names) == 2 and not raw else None
         cuts = []
-        if opts.get("trim", True):   # gentle pause removal: only where the words have a gap AND the audio is really quiet
+        if raw:   # dead air and filler out, cuts only between words in measured silence, 120 ms of breath room kept, 30 ms audio fades at every join
+            try: cuts = TR.plan_cuts_raw(words, t0, t1, TR.silences(source, t0, t1))
+            except Exception as e: print(f"raw cut planning failed, no cuts: {str(e)[-200:]}", file=sys.stderr, flush=True)
+        elif opts.get("trim", True):   # gentle pause removal: only where the words have a gap AND the audio is really quiet
             try: cuts = TR.plan_cuts(words, t0, t1, TR.silences(source, t0, t1))
             except Exception as e: print(f"pause detection failed, no trimming: {str(e)[-200:]}", file=sys.stderr, flush=True)
         applied = {}
         try: crop = R.detect_content(source, t0, t1)   # baked-in bars/padding around the picture are cropped away first
         except Exception as e: crop = None; print(f"bar detection failed: {str(e)[-120:]}", file=sys.stderr, flush=True)
-        tmp, ln = R.prepare_cut(source, t0, t1, work, stem, cuts=cuts, info=applied, crop=crop)
+        tmp, ln = R.prepare_cut(source, t0, t1, work, stem, cuts=cuts, info=applied, crop=crop, fade=0.03 if raw else 0.012)
         cuts = applied.get("cuts", [])
         cwords = TR.remap(words, t0, cuts) if cuts else None   # words on the trimmed timeline, so captions stay in sync
         try:
@@ -68,9 +74,11 @@ def run(source, opts, outdir, emit):
             cap = C.x_caption(p["hook"], opts["speaker"], p["quotes"], p["headline"] if p["title_score"] else None)
             post = C.post_text(p["hook"], opts["speaker"], p["clip_text"], p["headline"] if p["title_score"] else None)
             rw = (cwords, 0.0, cdur) if cwords else (words, t0, t1)   # (words, t0, t1) as render_ratio wants them
+            transcript = TS.format_transcript(TS.kept_words(words, t0, t1, cuts)) if raw else ""
+            if raw: (outdir / f"{stem}-transcript.txt").write_text(transcript + "\n")
             def do(ratio):
                 out = outdir / f"{stem}-{ratio.replace(':', 'x')}.mp4"
-                kw = dict(speaker=opts["speaker"], plan=plans[ratio])
+                kw = dict(speaker=opts["speaker"], plan=plans[ratio], raw=raw, badge=bool(opts.get("badge")))
                 try:
                     info = R.render_ratio(tmp, ln, *rw, out, ratio, work, **kw)
                     if info["size"] > 48 * 1024 * 1024: info = R.render_ratio(tmp, ln, *rw, out, ratio, work, crf=26, **kw)
@@ -90,7 +98,7 @@ def run(source, opts, outdir, emit):
                        "size": info["size"], "x_caption": cap, "post_text": post, "ai_hook": p["ai_hook"], "ratio": ratio, "framing": info["framing"], "tracking": plans[ratio].get("info", ""),
                        "headline": p["headline"], "title_score": p["title_score"], "options": opt, "runner_up": p["runner_up"], "runner_score": p["runner_score"],
                        "opening": p["opening"], "hook_score": p["hook_score"], "parts": p["parts"], "total": p["total"], "reason": p["reason"],
-                       "source_len": t1 - t0, "trimmed": removed, "voice": bool(applied.get("voice")), "last": ratio == "16:9"}
+                       "source_len": t1 - t0, "trimmed": removed, "voice": bool(applied.get("voice")), "last": ratio == "16:9", "raw": raw, "transcript": transcript}
                 results.append(res)
                 emit("clip", **res)
         finally:

@@ -16,6 +16,11 @@ def send_video(chat_id, path, caption=None, width=None, height=None):
                           **({"width": width, "height": height} if width else {})}, files={"video": f}, timeout=600)
     return r.json()
 
+def send_document(chat_id, path, caption=None):
+    with open(path, "rb") as f:
+        r = requests.post(f"{_base()}/sendDocument", data={"chat_id": chat_id, "caption": (caption or "")[:1000]}, files={"document": f}, timeout=300)
+    return r.json()
+
 def get_updates(offset=None):
     return api("getUpdates", timeout=0, allowed_updates=["message"], **({"offset": offset} if offset else {}))
 
