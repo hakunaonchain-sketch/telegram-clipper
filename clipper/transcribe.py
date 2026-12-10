@@ -3,6 +3,7 @@ Returns (words, lines): words = [{word,start,end}] absolute seconds from the rea
 import os, re, subprocess, sys, time
 from pathlib import Path
 import requests
+from concurrent.futures import ThreadPoolExecutor
 
 GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 CHUNK_S = 600  # 10 min mp3 @32k ~2.4 MB, far under the 25 MB free-tier upload limit
@@ -30,25 +31,29 @@ def groq_transcribe(wav, key):
     dur = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(wav)], text=True))
     if dur > 7000:  # free tier = 7,200 audio-seconds/hour
         raise RuntimeError("audio longer than Groq free hourly audio cap")
-    words = []
-    for i, off in enumerate(range(0, int(dur) + 1, CHUNK_S)):
+    def chunk(i, off):
         mp3 = Path(str(wav)).with_suffix(f".{i}.mp3")
         subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", str(off), "-t", str(CHUNK_S), "-i", str(wav), "-ac", "1", "-b:a", "32k", str(mp3)], check=True)
-        if mp3.stat().st_size < 2000: break
-        for attempt in range(3):
-            with open(mp3, "rb") as f:
-                r = requests.post(GROQ_URL, headers={"Authorization": f"Bearer {key}"}, files={"file": f},
-                                  data=[("model", os.environ.get("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")), ("response_format", "verbose_json"),
-                                        ("timestamp_granularities[]", "word"), ("timestamp_granularities[]", "segment"), ("temperature", "0")], timeout=300)
-            if r.status_code == 429 and attempt < 2:
-                time.sleep(30); continue
-            r.raise_for_status(); break
+        if mp3.stat().st_size < 2000: mp3.unlink(missing_ok=True); return []
+        try:
+            for attempt in range(3):
+                with open(mp3, "rb") as f:
+                    r = requests.post(GROQ_URL, headers={"Authorization": f"Bearer {key}"}, files={"file": f},
+                                      data=[("model", os.environ.get("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")), ("response_format", "verbose_json"),
+                                            ("timestamp_granularities[]", "word"), ("timestamp_granularities[]", "segment"), ("temperature", "0")], timeout=300)
+                if r.status_code == 429 and attempt < 2:
+                    time.sleep(30); continue
+                r.raise_for_status(); break
+        finally:
+            mp3.unlink(missing_ok=True)
         j = r.json()
         cw = [{"word": w["word"].strip(), "start": w["start"] + off, "end": w["end"] + off} for w in j.get("words", [])]
         segs = [{"start": s["start"] + off, "end": s["end"] + off, "text": s["text"].strip()} for s in j.get("segments", [])]
         _attach_punct(cw, segs)
-        words += cw
-        mp3.unlink(missing_ok=True)
+        return cw
+    offs = list(range(0, int(dur) + 1, CHUNK_S))
+    with ThreadPoolExecutor(max_workers=3) as ex:   # chunks upload at the same time; results are joined in order
+        words = [w for part in ex.map(lambda t: chunk(*t), enumerate(offs)) for w in part]
     if not words: raise RuntimeError("Groq returned no words")
     return words
 

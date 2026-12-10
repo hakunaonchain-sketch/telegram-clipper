@@ -1,10 +1,10 @@
 """Cut a clip and burn the reference caption style (see /workspace/telegram-clipper-ref/style.md): quiet lowercase white 1-3 word captions from the first frame,
-amber key word, a big black-on-white rounded hook title card for the whole clip (Pillow PNG overlay), top-left @hakuna_clips badge, -14 LUFS.
+amber key word, top-left @hakuna_clips badge (Pillow PNG overlay), -14 LUFS. No on-screen title: the hook goes in the Telegram message and the post text.
 Renders 9:16 (speaker-following crop, or a two-speaker stack when two people are reliably detected) and 16:9 (wide) from one cut."""
 import json, math, re, subprocess, sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from . import track, titlecard
+from . import track, labels as lbl
 
 FONTS = str(Path(__file__).resolve().parent.parent / "fonts-ui")
 FONT = "Poppins"   # Poppins Bold (SIL OFL, Google Fonts), shipped in fonts-ui/
@@ -14,7 +14,6 @@ WHITE = r"{\c&H00FFFFFF&}"
 # (text bottom <= y 1248), 120 px from the left and out of the right 300 px column below y 840 (so x <= 780). That box is x 120-780, y 288-1248.
 SAFE9 = {"x0": 120, "x1": 780, "y0": 288, "y1": 1248}
 # 16:9: EBU R95 graphics-safe 5% margins (96 px / 54 px) and captions kept ~15% of the height above the bottom edge, clear of YouTube/X player controls.
-GAP = 26   # px between the title card and the captions (9:16 stack)
 
 @dataclass
 class Layout:
@@ -219,7 +218,7 @@ def prepare_cut(source, t0, t1, workdir, stem, cuts=None, voice=True, info=None,
             done = {"cuts": list(cuts) if use_cuts else [], "voice": use_voice}; break
         except subprocess.CalledProcessError as e:
             print(f"cut step failed (cuts={use_cuts}, voice={use_voice}): {(e.stderr or '')[-300:]}", file=sys.stderr, flush=True)
-    p = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(tmp), "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-vn", "-i", str(tmp), "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
                        check=True, capture_output=True, text=True)
     m = re.search(r"\{[^{}]*input_i[^{}]*\}", p.stderr, re.S)
     meas = json.loads(m.group(0))
@@ -231,100 +230,64 @@ def prepare_cut(source, t0, t1, workdir, stem, cuts=None, voice=True, info=None,
 BLUR_FIT = ("[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=30:5,eq=brightness=-0.12[bg];"
             "[b]scale={W}:{H}:force_original_aspect_ratio=decrease,setsar=1[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2")
 
-def _card(headline, workdir, stem, L):
-    """Title card PNG for this ratio, or None (no headline / drawing failed: the clip is still rendered)."""
-    if not headline: return None
-    try: return titlecard.make_card(headline, Path(workdir) / f"{stem}-card.png", L.W, L.name)
-    except Exception as e:
-        print(f"title card failed: {type(e).__name__}: {str(e)[:120]}", file=sys.stderr, flush=True); return None
-
 def _cap_h(L): return L.fontsize * 1.5
 
-def stack_9x16(face, sh, T):
-    """Vertical plan for 9:16 single speaker. Title card (height T) centred on the frame, captions right under it, both inside the safe box.
-    If the speaker's chin would sit under the card, zoom in 1.05-1.4x and shift the window so the chin lands above it (never over the face/mouth).
-    face = (median face centre-y, face height) in source px or None. -> dict(zoom, y0, title_cy, cap_cy, note)"""
-    L = LAYOUTS["9:16"]; C = _cap_h(L); S = T + GAP + C
-    top = 960 - T / 2
-    if top + S > SAFE9["y1"]: top = SAFE9["y1"] - S
-    plan = {"zoom": 1.0, "y0": 0, "note": ""}
-    def fin(top):
-        plan.update(title_cy=int(top + T / 2), cap_cy=int(top + T + GAP + C / 2)); return plan
-    if not face or not sh: return fin(top)
-    cy, fh = face; chin_s, top_s = cy + 0.58 * fh, cy - 0.62 * fh
-    want = top - 24                                    # chin must land above the card
-    z = 1.0
-    while z <= 1.401:
-        hh = sh / z; k = 1920 / hh
-        y0 = max(0.0, chin_s - want / k)
-        if y0 <= sh - hh and (top_s - y0) * k >= 10:   # feasible and the head is not cut off at the top
-            plan.update(zoom=z, y0=int(y0), note=("zoom %.2fx" % z) if z > 1.001 else ""); return fin(top)
-        z = round(z + 0.05, 2)
-    # face too big even at 1.4x: best effort, push the stack down inside the safe box (the chin may touch the card)
-    hh = sh / 1.4; k = 1920 / hh; y0 = max(0.0, min(sh - hh, chin_s - want / k))
-    chin_out = (chin_s - y0) * k
-    plan.update(zoom=1.4, y0=int(y0), note="zoom 1.40x (large face)")
-    return fin(max(top, min(SAFE9["y1"] - S, chin_out + 24)))
+def cap_slot_9x16(face, sh):
+    """Vertical centre of the captions on a single-speaker 9:16: just under the chin (about 40 px gap) inside the safe box; if the face sits so low there is no room,
+    above the head; never above y 420 (clear of the badge) or below the safe box. No face known: lower-middle of the safe box.
+    face = (median face centre-y, face height) in source px or None."""
+    L = LAYOUTS["9:16"]; C = _cap_h(L); lo, hi = 420 + C / 2, SAFE9["y1"] - C / 2
+    if not face or not sh: return int(min(hi, 1100))
+    cy, fh = face; k = 1920 / sh
+    chin, top = (cy + 0.58 * fh) * k, (cy - 0.62 * fh) * k
+    y = chin + 40 + C / 2
+    if y > hi:
+        y = top - 30 - C / 2
+        if y < lo: y = hi
+    return int(max(lo, min(hi, y)))
 
-def _wide_title_y(card_h, face_top_out):
-    """16:9: title card in the upper middle unless a face is up there; then it sits just above the caption line instead. -> y of the card's top."""
-    y = 70
-    if face_top_out is not None and y + card_h > face_top_out - 20:
-        y = int(855 - _cap_h(LAYOUTS["16:9"]) / 2 - 24 - card_h)
-    return y
+SCALE_FLAGS = "bicubic"
+X264 = ["-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-pix_fmt", "yuv420p"]
 
-def render_ratio(tmp, ln, all_words, t0, t1, out_path, ratio, workdir, headline="", speaker="", plan=None, crf=18):
-    """Render one aspect ratio from the prepared cut. 9:16: speaker-following crop (plan from make_plans), a two-speaker stack, or a centre crop; 16:9: wide."""
+def render_ratio(tmp, ln, all_words, t0, t1, out_path, ratio, workdir, headline="", speaker="", plan=None, crf=19):
+    """Render one aspect ratio from the prepared cut. 9:16: speaker-following crop (plan from make_plans), a two-speaker stack, or a centre crop; 16:9: wide.
+    `headline` is kept for compatibility and ignored: there is no on-screen title any more."""
     L0 = LAYOUTS[ratio]; plan = plan or {}
     out_path = Path(out_path); workdir = Path(workdir)
     stem = out_path.stem
     ass = workdir / f"{stem}.ass"; gs = workdir / f"{stem}.filter"
     dur = t1 - t0
     sw, sh, _ = probe(tmp)
-    card = _card(headline, workdir, stem, L0)
-    T = card["h"] if card else 0
     q = lambda x: str(x).replace("\\", "\\\\").replace(":", "\\:").replace("'", r"\'")
     mode, labels = "wide", None
-    base = None
+    L = L0
     if ratio == "9:16" and plan.get("mode") == "split" and plan.get("panels"):
         mode = "split"
         pw, ph = plan["cw"], plan["ch"]
         pa, pb = plan["panels"]
         base = (f"[0:v]split=2[s1][s2];"
-                f"[s1]crop=w={pw}:h={ph}:x='{track.crop_x_expr(pa['keys'])}':y={pa['y0']},scale=1080:960:flags=lanczos[ta];"
-                f"[s2]crop=w={pw}:h={ph}:x='{track.crop_x_expr(pb['keys'])}':y={pb['y0']},scale=1080:960:flags=lanczos[tb];"
+                f"[s1]crop=w={pw}:h={ph}:x='{track.crop_x_expr(pa['keys'])}':y={pa['y0']},scale=1080:960:flags={SCALE_FLAGS}[ta];"
+                f"[s2]crop=w={pw}:h={ph}:x='{track.crop_x_expr(pb['keys'])}':y={pb['y0']},scale=1080:960:flags={SCALE_FLAGS}[tb];"
                 f"[ta][tb]vstack=inputs=2,setsar=1[base]")
-        top = 960 - T / 2
-        C = _cap_h(L0)
-        cap_cy = int(min(SAFE9["y1"] - C / 2, top + T + GAP + C / 2))
-        L = replace(L0, cap_y=cap_cy)
-        title_xy = (0, int(top)) if card else None
+        L = replace(L0, cap_y=960)   # captions on the seam between the two speakers
         names = plan.get("names")
-        if names and len(names) == 2: labels = [(names[0], 120, 364), (names[1], 120, 1262)]   # white tags: top speaker under the badge, bottom speaker below the caption/title block
+        if names and len(names) == 2: labels = [(names[0], 120, 364), (names[1], 120, 1262)]   # white tags: top speaker under the badge, bottom speaker low on the panel
     elif ratio == "9:16" and sw / sh > L0.W / L0.H:
         if plan.get("mode") == "tracked" and plan.get("keys"): cw, ch = plan["cw"], plan["ch"]; x = track.crop_x_expr(plan["keys"]); mode = "tracked"; y0 = plan.get("y0", 0)
         else: ch = sh; cw = int(round(sh * 9 / 16 / 2)) * 2; x = f"{(sw - cw) // 2}"; mode = "center"; y0 = 0
-        st = plan if (mode == "tracked" and plan.get("title_cy")) else stack_9x16(None, None, T)
-        base = f"[0:v]crop=w={cw}:h={ch}:x='{x}':y={y0},scale={L0.W}:{L0.H}:flags=lanczos,setsar=1[base]"
-        L = replace(L0, cap_y=int(st["cap_cy"]))
-        title_xy = (0, int(st["title_cy"] - T / 2)) if card else None
+        base = f"[0:v]crop=w={cw}:h={ch}:x='{x}':y={y0},scale={L0.W}:{L0.H}:flags={SCALE_FLAGS},setsar=1[base]"
+        L = replace(L0, cap_y=int(plan.get("cap_cy") or cap_slot_9x16(None, None)) if mode == "tracked" else cap_slot_9x16(None, None))
     else:
-        if abs(sw / sh - L0.W / L0.H) < 0.02: base = f"[0:v]scale={L0.W}:{L0.H}:flags=lanczos,setsar=1[base]"
+        if abs(sw / sh - L0.W / L0.H) < 0.02: base = f"[0:v]scale={L0.W}:{L0.H}:flags={SCALE_FLAGS},setsar=1[base]"
         else: base = BLUR_FIT.format(W=L0.W, H=L0.H) + "[base]"
-        if ratio == "9:16": st = stack_9x16(None, None, T); L = replace(L0, cap_y=int(st["cap_cy"])); title_xy = (0, int(st["title_cy"] - T / 2)) if card else None
-        else:
-            ft = plan.get("face_top")
-            L = L0
-            title_xy = (0, _wide_title_y(T, (ft * L0.H / plan["src_h"]) if ft and plan.get("src_h") else None)) if card else None
-    if card and title_xy: title_xy = (int((L.W - card["w"]) / 2), title_xy[1])
+        if ratio == "9:16": L = replace(L0, cap_y=cap_slot_9x16(None, None))
     write_ass(ass, phrases_1to3(clip_words(all_words, t0, t1), L), dur, L, speaker, labels)
     sub = f"subtitles='{q(ass)}':fontsdir='{q(FONTS)}'"
-    ovs = []   # PNG overlays (png, x, y) shown for the whole clip: title card, @hakuna_clips badge, name tags
-    if card and title_xy: ovs.append((card["path"], title_xy[0], title_xy[1]))
+    ovs = []   # PNG overlays (png, x, y) shown for the whole clip: @hakuna_clips badge, name tags
     try:
-        b = titlecard.make_label("@hakuna_clips", workdir / f"{stem}-badge.png", L.tag_size); ovs.append((b["path"], L.tag_x, L.tag_y))
+        b = lbl.make_label("@hakuna_clips", workdir / f"{stem}-badge.png", L.tag_size); ovs.append((b["path"], L.tag_x, L.tag_y))
         for k, (text, x, y) in enumerate(labels or []):
-            t = titlecard.make_label(text, workdir / f"{stem}-name{k}.png", int(L.tag_size * 0.95)); ovs.append((t["path"], x, y))
+            t = lbl.make_label(text, workdir / f"{stem}-name{k}.png", int(L.tag_size * 0.95)); ovs.append((t["path"], x, y))
     except Exception as e: print(f"label overlay failed: {type(e).__name__}: {str(e)[:100]}", file=sys.stderr, flush=True)
     inputs = ["-i", str(tmp)]; chain = base; last = "base"
     for k, (png, x, y) in enumerate(ovs, 1):
@@ -333,31 +296,23 @@ def render_ratio(tmp, ln, all_words, t0, t1, out_path, ratio, workdir, headline=
     graph = f"{chain};[{last}]{sub}[v]"
     gs.write_text(graph)
     run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + inputs + ["-filter_complex_script", str(gs), "-map", "[v]", "-map", "0:a",
-         "-af", ln, "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-profile:v", "high", "-pix_fmt", "yuv420p",
-         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest", str(out_path)])
+         "-af", ln] + X264 + ["-crf", str(crf), "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest", str(out_path)])
     return {"path": str(out_path), "duration": probe(out_path)[2], "size": out_path.stat().st_size, "framing": mode}
 
 def make_plans(tmp, dur, headline="", names=None):
-    """9:16: two-speaker stack when two people are reliably in frame, else the speaker-following crop (zoomed just enough to keep the chin above the title card),
-    else a centre crop. 16:9 keeps its normal wide framing (no tracking, no punch-in) and only learns where faces are, to keep the title clear of them.
-    Never raises: any failure gives a centre crop."""
+    """9:16: two-speaker stack when two people are reliably in frame, else the speaker-following crop, else a centre crop; the plan also carries where the captions go
+    (just under the speaker's chin). 16:9 keeps its normal wide framing (no tracking, no punch-in). Never raises: any failure gives a centre crop."""
     wide = {"mode": "full", "info": "normal wide framing"}
     try:
         sw, sh, _ = probe(tmp)
         cw9 = int(round(sh * 9 / 16 / 2)) * 2
-        T = 0
-        if headline:
-            try: T = titlecard.make_card(headline, Path(tmp).with_name("_measure.png"), 1080, "9:16")["h"]
-            except Exception: T = 260
         if sw <= cw9: return {"mode": "center", "info": "source is not wider than 9:16"}, wide
         an = track.analyse(tmp, dur)
-        tops = sorted(f[1] - 0.62 * f[2] for fs in (an.get("faces") or []) for f in fs)
-        if tops: wide.update(face_top=tops[len(tops) // 10], src_h=sh)
         sp = track.detect_split(an, sw, sh)
         if sp:
             dt = 1.0 / track.SAMPLE_FPS
             panels = []
-            for who, top_frac in (("A", 0.14), ("B", 0.30)):   # head top at 14% of the top panel; at 30% of the bottom one, so its head starts under the captions (abs y ~1248)
+            for who, top_frac in (("A", 0.14), ("B", 0.30)):   # head top at 14% of the top panel; at 30% of the bottom one, so its head starts under the captions on the seam
                 P = sp[who]
                 keys = track.smooth_path(P["xs"], dt, sp["cw"], sw, dur)
                 if keys is None: raise ValueError("no usable face in a panel")
@@ -366,12 +321,7 @@ def make_plans(tmp, dur, headline="", names=None):
             return {"mode": "split", "panels": panels, "cw": sp["cw"], "ch": sp["ch"], "names": names, "info": sp["why"], "src_h": sh}, wide
         p9 = track.make_plan(an, cw9, sh, dur); p9["src_h"] = sh
         face = p9.get("face_src") if p9.get("mode") == "tracked" else None
-        st = stack_9x16(face, sh, T)
-        if st["zoom"] > 1.001 and p9.get("mode") == "tracked":   # smaller window: recompute the pan with the narrower crop
-            ch = int(sh / st["zoom"]) // 2 * 2; cw = int(ch * 9 / 16) // 2 * 2
-            p9 = track.make_plan(an, cw, ch, dur); p9["src_h"] = sh
-        p9.update(zoom=st["zoom"], y0=st["y0"], title_cy=st["title_cy"], cap_cy=st["cap_cy"], face_src=face)
-        if st["note"]: p9["info"] = (p9.get("info", "") + "; " + st["note"]).strip("; ")
+        p9.update(y0=0, cap_cy=cap_slot_9x16(face, sh), face_src=face)
         return p9, wide
     except Exception as e:
         msg = f"tracking failed ({type(e).__name__}: {str(e)[:100]})"

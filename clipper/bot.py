@@ -66,7 +66,7 @@ def process():
                     cap = (f"Clip {kw['n']}, {label} · {kw['category']} · {kw['duration']:.0f}s{trimmed} · source {kw['start']}–{kw['end']}\n"
                            f"Score {kw['total']}/100: hook {pt['hook']} · payoff {pt['payoff']} · standalone {pt['standalone']} · finance {pt['finance']}\n"
                            f"Why: {kw['reason']}\n"
-                           f"Title: {kw['headline']} ({kw['title_score']}/100)\nRunner-up: {kw['runner_up'] or 'none'}" + (f" ({kw['runner_score']}/100)" if kw["runner_up"] else "") + "\n"
+                           f"Hooks (best first):\n" + "\n".join(f"{i + 1}. {o['text']} ({o['score']})" for i, o in enumerate((kw.get("options") or [{"text": kw["headline"], "score": kw["title_score"]}])[:3])) + "\n"
                            f"Opening line: \"{kw['opening']}\"")
                     if len(cap) > 1000: cap = cap[:997] + "…"
                     r = tg.send_video(chat, kw["path"], cap, *((1920, 1080) if kw["ratio"] == "16:9" else (1080, 1920)))

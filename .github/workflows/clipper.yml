@@ -2,7 +2,12 @@ name: clipper
 on:
   schedule:
     - cron: "*/5 * * * *"   # checks Telegram every 5 min (GitHub may delay scheduled runs)
-  workflow_dispatch: {}      # "Run workflow" button = check Telegram right now
+  workflow_dispatch:         # "Run workflow" button = check Telegram right now
+    inputs:
+      warm_install:
+        description: "Also run the install steps (only to time them)"
+        type: boolean
+        default: false
 concurrency:
   group: clipper
   cancel-in-progress: false
@@ -23,10 +28,22 @@ jobs:
         id: peek
         run: pip install -q requests && python -m clipper.bot peek
       - name: Install tools
-        if: steps.peek.outputs.has_jobs == 'true'
+        if: steps.peek.outputs.has_jobs == 'true' || github.event.inputs.warm_install == 'true'
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          pip install -q -r requirements.txt
+          # pip installs in the background while ffmpeg is fetched: a static ffmpeg build (about 3 s) instead of apt (about 30 s); apt stays as the fallback
+          pip install -q -r requirements.txt &
+          PIP=$!
+          mkdir -p "$HOME/ffbin"
+          if curl -fsSL --retry 3 -o /tmp/ff.tar.xz https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz \
+             && tar -xJf /tmp/ff.tar.xz -C /tmp --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' \
+             && mv /tmp/ffmpeg-*/bin/ffmpeg /tmp/ffmpeg-*/bin/ffprobe "$HOME/ffbin/" \
+             && "$HOME/ffbin/ffmpeg" -hide_banner -filters | grep -q " subtitles " && "$HOME/ffbin/ffmpeg" -hide_banner -encoders | grep -q libx264; then
+            echo "$HOME/ffbin" >> "$GITHUB_PATH"; echo "static ffmpeg ready"
+          else
+            echo "static ffmpeg unavailable, using apt"; sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+          wait $PIP
+          ffmpeg -version | head -1 || "$HOME/ffbin/ffmpeg" -version | head -1
       - name: Make clips
         if: steps.peek.outputs.has_jobs == 'true'
         run: python -m clipper.bot process

@@ -8,6 +8,7 @@ MAX_S, MIN_S = 58.0, 12.0
 # len=short|medium|long: final clip length in seconds AFTER pause removal (default: unchanged, 12-58 s). Source length is always capped at 58 s.
 LENGTHS = {"short": (15.0, 30.0), "medium": (30.0, 45.0), "long": (45.0, 58.0)}
 GEMINI_MODELS = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite").split(",")
+HOOK_MODELS = os.environ.get("GEMINI_HOOK_MODEL", "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite").split(",")   # small call, so a stronger writer is affordable
 GROQ_MODELS = os.environ.get("GROQ_LLM_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(",")
 
 def log(*a): print(*a, file=sys.stderr, flush=True)
@@ -21,10 +22,9 @@ Each line is "[id] m:ss text". Return up to {n} candidate moments, best first. R
 - Length between {mn} and {mx} seconds of source time (use the timestamps). Never exceed {mx}.
 - Categories: funny, educative, or controversial. Moments must not overlap.
 - "hook": ONE sentence, news-style, naming the speaker ({speaker}), describing only what is actually said in the lines. Do not add any fact, number, or name that is not in the lines.
-- "titles": 5 DIFFERENT candidate on-screen hook titles for this moment, 5-8 words each, in plain spoken English. Each must use a different structure (e.g. a number or money amount, a question the clip answers, "If you...", a contrarian claim, a cold-open story line, a named person or company). Use ONLY facts, numbers and names that appear in the lines, and reuse the speaker's own words where you can (write numbers as digits, e.g. $45, not words). No hype or marketing words (secret, ultimate, game-changer, unlock, shocking, mind-blowing), no emoji, no promise the clip does not pay off.
 - "quote_lines": 2-3 line ids from inside the moment that are the strongest quotable lines (the code copies them verbatim).
 - Scores 1-10: "hook_strength" (how hard the first 3 seconds grab a finance viewer), "payoff" (complete thought + clear payoff), "standalone" (works without visuals or earlier context), "finance" (relevance to money/markets/business).
-Return ONLY JSON: {{"clips":[{{"start_line":int,"end_line":int,"category":"funny|educative|controversial","hook_strength":1-10,"payoff":1-10,"standalone":1-10,"finance":1-10,"hook":"...","titles":["...","...","...","...","..."],"quote_lines":[int,...]}}]}}
+Return ONLY JSON: {{"clips":[{{"start_line":int,"end_line":int,"category":"funny|educative|controversial","hook_strength":1-10,"payoff":1-10,"standalone":1-10,"finance":1-10,"hook":"...","quote_lines":[int,...]}}]}}
 
 TRANSCRIPT:
 {text}"""
@@ -34,11 +34,15 @@ def _json_from(text):
     a, b = text.find("{"), text.rfind("}")
     return json.loads(text[a:b + 1])
 
-def call_gemini(prompt, key):
+def call_gemini(prompt, key, models=None, thinking=None):
     last = None
-    for m in GEMINI_MODELS:
-        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m.strip()}:generateContent", params={"key": key},
-                          json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3, "maxOutputTokens": 8192}}, timeout=180)
+    for m in (models or GEMINI_MODELS):
+        gc = {"responseMimeType": "application/json", "temperature": 0.3, "maxOutputTokens": 8192}
+        if thinking: gc["thinkingConfig"] = thinking   # e.g. {"thinkingLevel": "minimal"}: the model answers in seconds instead of reasoning first
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m.strip()}:generateContent"
+        r = requests.post(url, params={"key": key}, json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gc}, timeout=180)
+        if r.status_code == 400 and thinking:   # this model doesn't take the thinking setting: ask again without it
+            gc.pop("thinkingConfig"); r = requests.post(url, params={"key": key}, json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gc}, timeout=180)
         if r.status_code == 200:
             try: return _json_from(r.json()["candidates"][0]["content"]["parts"][0]["text"]), f"gemini:{m.strip()}"
             except Exception as e: last = repr(e)
@@ -129,7 +133,7 @@ def _fit(lines, words, c, allow_mid=False, lo=MIN_S, hi=MAX_S):
     opening = sent if len(words_o) <= 25 else " ".join(words_o[:25]) + "…"
     return {"a": s, "b": b, "i0": o["i0"], "t0": o["t0"], "score": total, "hook_score": int(round(hook)), "opening": H.tidy(opening), "why": why,
             "parts": {"hook": int(round(hook)), "payoff": int(round(payoff)), "standalone": int(round(stand)), "finance": int(round(fin))}, "total": int(round(max(0, min(100, total)))),
-            "category": str(c.get("category", "highlight")).lower(), "hook": str(c.get("hook", "") or "").strip(), "titles": (c.get("titles") if isinstance(c.get("titles"), list) else []) + ([c["headline"]] if c.get("headline") else []),
+            "category": str(c.get("category", "highlight")).lower(), "hook": str(c.get("hook", "") or "").strip(),
             "quote_lines": [q for q in c.get("quote_lines", []) if isinstance(q, int) and s <= q <= b], "mid": o["mid_thought"]}
 
 def heuristic_candidates(lines, words, n, lo=MIN_S, hi=MAX_S, pref=(18, 48)):
@@ -191,6 +195,47 @@ def _choose(lines, fitted, n):
         if len(chosen) >= n: break
     return chosen
 
+HOOK_PROMPT = """You write the on-screen hook title and the post line for short clips cut from a finance podcast. Speaker: {speaker}.
+For EACH clip below write "options": 6 hook titles of 4-7 words, each a DIFFERENT type. Name the person or company whenever the clip says who. Short and punchy beats complete; a title may be a fragment but must be a real phrase a person could say:
+- number_reveal: leads with a real number or amount ("$25 million for a candy company")
+- contrarian: a claim most people would argue with, stated flat
+- authority_reveal: a named person or company plus what they did or revealed
+- stakes: what it cost, or what was at risk
+- curiosity_gap: an open question or half-told fact that the clip then answers
+- story_open: the cold-open line of a story told in the clip
+- plain_claim: the clip's sharpest point in plain words
+Hard rules:
+- Use ONLY facts, numbers, names and companies that appear in that clip's text. Write numbers as digits and reuse the speaker's own words where you can.
+- Every option has "evidence": 4-12 words copied EXACTLY from the clip that the option is built from.
+- Never turn a hedge ("could", "might", "I think") into a certain claim, and never reverse what the speaker said.
+- Sound like a person talking, not an ad: plain words, sentence case, no exclamation marks, no emoji, no hashtags. No cliches (secret, unlock, game-changer, insane, shocking, mind-blowing, "here's why", "nobody tells you", "the truth about"). No engagement bait (watch till the end, wait for it, part 1, follow for more).
+- A question is only allowed if the clip answers it.
+- Style examples only (other topics): "Buffett paid $25 million for a candy company" / "He was 20. The door was locked." / "Why Burry sold everything in 2007" / "$4 billion gone in one weekend" / "Most index funds hold this stock" / "Munger said never borrow to invest". Bad: "The secret behind Buffett's insane returns" / "Unlocking wealth lessons" / "You won't believe this".
+- "post_line": ONE news-style sentence (max 25 words) that names {speaker} and says only what is said in the clip.
+Return ONLY JSON: {{"clips":[{{"id":int,"post_line":"...","options":[{{"type":"...","text":"...","evidence":"..."}}]}}]}}
+
+CLIPS:
+{clips}"""
+
+def hook_options(texts, speaker):
+    """One request for all chosen clips -> {clip index: {"post_line": str, "options": [dict]}}. {} when no model is reachable (the code then uses transcript windows)."""
+    gk, qk = os.environ.get("GEMINI_API_KEY"), os.environ.get("GROQ_API_KEY")
+    prompt = HOOK_PROMPT.format(speaker=speaker, clips="\n\n".join(f"[clip {i}]\n{t}" for i, t in enumerate(texts)))
+    for key, fn in ((gk, call_gemini), (gk, call_gemini), (qk, call_groq)):   # gemini gets a second try: 503 "busy" answers usually clear in seconds
+        if not key: continue
+        if fn is call_gemini and key is gk and getattr(hook_options, "_tried", False): time.sleep(4)
+        hook_options._tried = True
+        try:
+            j, used = fn(prompt, key, HOOK_MODELS, {"thinkingLevel": "minimal"}) if fn is call_gemini else fn(prompt, key)
+            out = {}
+            for c in j.get("clips", []):
+                try: out[int(c["id"])] = {"post_line": str(c.get("post_line") or "").strip(), "options": [o for o in c.get("options", []) if isinstance(o, dict)]}
+                except Exception: continue
+            if out: return out
+        except Exception as e:
+            log("hook options failed:", repr(e)[:200])
+    return {}
+
 def pick(lines, n, speaker, words=None, length=None):
     n = max(1, min(int(n), 5))
     lo, hi = LENGTHS.get(length, (MIN_S, MAX_S))
@@ -217,17 +262,19 @@ def pick(lines, n, speaker, words=None, length=None):
     chosen.sort(key=lambda f: f["t0"])
     res = []
     from . import titles as TT
-    tinfo = TT.assign([{"clip_text": " ".join(l["text"] for l in lines[f["a"]:f["b"] + 1]),
-                        "tail_text": " ".join(l["text"] for l in lines[max(f["a"], f["b"] - 1):f["b"] + 1]),
-                        "model_titles": f["titles"], "opening": f["opening"]} for f in chosen])
-    for f, ti in zip(chosen, tinfo):
+    ctexts = [" ".join(l["text"] for l in lines[f["a"]:f["b"] + 1]) for f in chosen]
+    hk = hook_options(ctexts, speaker) if chosen else {}
+    tinfo = TT.assign([{"clip_text": ctexts[i], "tail_text": " ".join(l["text"] for l in lines[max(f["a"], f["b"] - 1):f["b"] + 1]),
+                        "model_options": hk.get(i, {}).get("options"), "opening": f["opening"]} for i, f in enumerate(chosen)])
+    for ci, (f, ti) in enumerate(zip(chosen, tinfo)):
         quotes = _pick_quotes(lines, f)
         clip_text = " ".join(l["text"] for l in lines[f["a"]:f["b"] + 1])
-        hook, ai_hook = f["hook"], True
+        pl = hk.get(ci, {}).get("post_line") or ""
+        hook, ai_hook = (pl if _hook_ok(pl, clip_text) and (speaker.replace("&", " ").split() or ["?"])[0].lower() in pl.lower() else f["hook"]), True
         if not _hook_ok(hook, clip_text):
             hook, ai_hook = f'{speaker} on stream: "{quotes[0].rstrip(".,")}"', False
             if len(quotes) > 1: quotes = quotes[1:]
         res.append({"t0": f["t0"], "t1": lines[f["b"]]["end"], "category": f["category"] if f["category"] in ("funny", "educative", "controversial") else "educative",
                     "hook": hook, "ai_hook": ai_hook, "quotes": quotes, "clip_text": clip_text, "i0": f["i0"], "i1": lines[f["b"]]["i1"],
-                    "headline": ti["title"], "title_score": ti["title_score"], "runner_up": ti["runner_up"], "runner_score": ti["runner_score"], "title_structure": ti["structure"], "title_source": ti["source"], "opening": f["opening"], "hook_score": f["hook_score"], "why": f["why"], "parts": f["parts"], "total": f["total"], "reason": reason(f["parts"], f["why"], ti)})
+                    "headline": ti["title"], "title_score": ti["title_score"], "options": ti["options"], "runner_up": ti["runner_up"], "runner_score": ti["runner_score"], "title_structure": ti["structure"], "title_source": ti["source"], "opening": f["opening"], "hook_score": f["hook_score"], "why": f["why"], "parts": f["parts"], "total": f["total"], "reason": reason(f["parts"], f["why"], ti)})
     return res, method

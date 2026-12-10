@@ -1,29 +1,21 @@
-"""Offline checks for the title card, the 9:16 stack placement and the two-speaker detection (no video needed)."""
+"""Offline checks for the caption placement (no on-screen title any more), two-speaker detection and bar detection. Run: python scripts/test_layout.py"""
 import sys, tempfile, random
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from clipper import titlecard, render as R, track
+from clipper import render as R, track
 
 tmp = Path(tempfile.mkdtemp())
-# title card: rounded white box, big type, 2 lines (3 only for long titles), 9:16 box <= ~75% of the width
-for t, maxlines in (("AI hacked its own security?", 2), ("160 lab tests for $365 a year", 2), ("Sanborn Map was selling for $45 a share", 3), ("Why did Buffett buy soggy cigar butts?", 3)):
-    c = titlecard.make_card(t, tmp / "c.png", 1080, "9:16")
-    assert len(c["lines"]) <= maxlines and c["w"] <= 0.76 * 1080 and c["px"] >= 62, (t, c)
-    assert " ".join(c["lines"]).replace("  ", " ") == t.upper()
-c16 = titlecard.make_card("AI hacked its own security?", tmp / "c16.png", 1920, "16:9")
-assert c16["w"] <= 0.42 * 1920 and len(c16["lines"]) == 2
-
-# stack: title card + captions inside the safe box; chin always above the card when a zoom can do it
-L = R.LAYOUTS["9:16"]; T = 250
-for cy, fh in ((430, 270), (380, 200), (500, 330), (330, 160), (None, None)):
-    st = R.stack_9x16(None if cy is None else (cy, fh), 1080, T)
-    top, bottom = st["title_cy"] - T / 2, st["cap_cy"] + R._cap_h(L) / 2
-    assert R.SAFE9["y0"] <= top and bottom <= R.SAFE9["y1"] + 1, (cy, st)
-    if cy is not None and st["zoom"] < 1.4:
-        k = 1920 / (1080 / st["zoom"]); chin_out = (cy + 0.58 * fh - st["y0"]) * k
-        assert chin_out <= top - 20, (cy, fh, st, chin_out, top)
-        assert st["y0"] <= 1080 - 1080 / st["zoom"] + 1
-assert R._wide_title_y(170, None) == 70 and R._wide_title_y(170, 150) > 300 and R._wide_title_y(170, 400) == 70
+# captions: nothing of the title is left behind: no title card module, caption slot inside the safe box, clear of the badge (y 300-352), under the chin when it fits
+import importlib.util
+assert importlib.util.find_spec("clipper.titlecard") is None and not hasattr(R, "stack_9x16")
+L = R.LAYOUTS["9:16"]; C = R._cap_h(L)
+for face in ((430, 270), (380, 200), (500, 330), (330, 160), (900, 300), (1100, 300), (200, 150), None):
+    cy = R.cap_slot_9x16(face, 1080)
+    assert 420 <= cy - C / 2 and cy + C / 2 <= R.SAFE9["y1"] + 1, (face, cy)
+    if face and cy - C / 2 > 420 and cy + C / 2 < R.SAFE9["y1"] - 1:   # not clamped: the caption box starts below the chin, or ends above the head
+        k = 1920 / 1080; chin, top = (face[0] + 0.58 * face[1]) * k, (face[0] - 0.62 * face[1]) * k
+        assert cy - C / 2 >= chin + 35 or cy + C / 2 <= top - 25, (face, cy, chin, top)
+assert R.LAYOUTS["16:9"].cap_y == 855   # wide captions sit in the lower third, unchanged
 
 # two-speaker detection on synthetic face tracks (source px, 1920x1080)
 def faces(n, left=True, right=True, act_l=1.0, act_r=1.0):

@@ -1,9 +1,13 @@
 import re
 
-def x_caption(hook, speaker, quotes):
-    """Quote-led X caption: one-sentence hook, then verbatim quotes with speaker labels (quotes are copied from the transcript)."""
+def _lead(title, hook):
+    t = (title or "").strip()
+    return f"{t}\n\n{hook.strip()}" if t and t.lower() not in hook.lower() else hook.strip()
+
+def x_caption(hook, speaker, quotes, title=None):
+    """X caption: the best hook line first, then the one-sentence news line, then verbatim quotes with speaker labels (quotes are copied from the transcript)."""
     body = "\n\n".join(f'{speaker}: "{q.strip()}"' for q in quotes)
-    return f"{hook.strip()}\n\n{body}"
+    return f"{_lead(title, hook)}\n\n{body}"
 
 _TAGS = [(r"\b(bitcoin|btc|crypto|ethereum|solana|memecoin|token|coin|coins|defi)\b", "#crypto"), (r"\b(stock|stocks|shares|nasdaq|s&p|earnings|dividend)\b", "#stocks"),
          (r"\b(invest|investor|investing|portfolio|etf|fund)\w*", "#investing"), (r"\b(trade|trading|trader|leverage|margin)\b", "#trading"),
@@ -19,6 +23,6 @@ def hashtags(text, speaker=""):
         if t not in out: out.append(t)
     return " ".join(out[:6])
 
-def post_text(hook, speaker, clip_text):
-    """Reference post format: a one-line news-style summary (naming the speaker) + hashtags, for TikTok/Shorts/Reels."""
-    return f"{hook.strip()}\n\n{hashtags(clip_text, speaker)}"
+def post_text(hook, speaker, clip_text, title=None):
+    """Post format for TikTok/Shorts/Reels: best hook line, a one-line news-style summary (naming the speaker), then hashtags."""
+    return f"{_lead(title, hook)}\n\n{hashtags(clip_text, speaker)}"

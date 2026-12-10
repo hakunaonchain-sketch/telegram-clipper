@@ -1,5 +1,6 @@
 """source video -> transcript -> picked moments -> rendered clips + X captions. emit(kind, **kw) reports progress."""
 import argparse, json, re, shutil, subprocess, sys, traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from . import transcribe as T, pick as P, render as R, captions as C, track, trim as TR
 
@@ -64,32 +65,39 @@ def run(source, opts, outdir, emit):
             cdur = R.probe(tmp)[2]
             removed = sum(b - a for a, b in cuts)
             plans = dict(zip(('9:16', '16:9'), R.make_plans(tmp, cdur, p["headline"], names)))   # tracking runs on the trimmed cut, so the crop stays in sync   # never raises; centre crop / full frame on failure
-            cap = C.x_caption(p["hook"], opts["speaker"], p["quotes"])
-            post = C.post_text(p["hook"], opts["speaker"], p["clip_text"])
+            cap = C.x_caption(p["hook"], opts["speaker"], p["quotes"], p["headline"] if p["title_score"] else None)
+            post = C.post_text(p["hook"], opts["speaker"], p["clip_text"], p["headline"] if p["title_score"] else None)
             rw = (cwords, 0.0, cdur) if cwords else (words, t0, t1)   # (words, t0, t1) as render_ratio wants them
-            for ratio in ("9:16", "16:9"):
+            def do(ratio):
                 out = outdir / f"{stem}-{ratio.replace(':', 'x')}.mp4"
-                kw = dict(headline=p["headline"], speaker=opts["speaker"], plan=plans[ratio])
+                kw = dict(speaker=opts["speaker"], plan=plans[ratio])
                 try:
                     info = R.render_ratio(tmp, ln, *rw, out, ratio, work, **kw)
                     if info["size"] > 48 * 1024 * 1024: info = R.render_ratio(tmp, ln, *rw, out, ratio, work, crf=26, **kw)
                 except Exception as e:
                     print(f"render {ratio} failed: {(getattr(e, 'stderr', '') or str(e))[-600:]}", file=sys.stderr, flush=True)
-                    if kw["plan"] and kw["plan"].get("mode") == "tracked":   # tracked crop failed: redo with a centre crop / full frame
+                    if kw["plan"] and kw["plan"].get("mode") in ("tracked", "split"):   # tracked/split crop failed: redo with a centre crop / full frame
                         kw["plan"] = plans[ratio] = {"mode": "center" if ratio == "9:16" else "full", "keys": None, "info": "tracked render failed, used fallback"}
                         info = R.render_ratio(tmp, ln, *rw, out, ratio, work, **kw)
                     else: raise
+                return ratio, out, info
+            with ThreadPoolExecutor(max_workers=2) as ex:   # both outputs encode at the same time (ffmpeg runs as separate processes)
+                done = dict((r, (o, i)) for r, o, i in ex.map(do, ("9:16", "16:9")))
+            for ratio in ("9:16", "16:9"):
+                out, info = done[ratio]
+                opt = p["options"]
                 res = {"n": k, "category": p["category"], "start": hms(t0 + offset), "end": hms(t1 + offset), "duration": info["duration"], "path": str(out),
                        "size": info["size"], "x_caption": cap, "post_text": post, "ai_hook": p["ai_hook"], "ratio": ratio, "framing": info["framing"], "tracking": plans[ratio].get("info", ""),
-                       "headline": p["headline"], "title_score": p["title_score"], "runner_up": p["runner_up"], "runner_score": p["runner_score"],
+                       "headline": p["headline"], "title_score": p["title_score"], "options": opt, "runner_up": p["runner_up"], "runner_score": p["runner_score"],
                        "opening": p["opening"], "hook_score": p["hook_score"], "parts": p["parts"], "total": p["total"], "reason": p["reason"],
                        "source_len": t1 - t0, "trimmed": removed, "voice": bool(applied.get("voice")), "last": ratio == "16:9"}
                 results.append(res)
                 emit("clip", **res)
         finally:
             tmp.unlink(missing_ok=True)
+    def opts_txt(r): return "\n".join(f"  {i + 1}. {o['text']}  ({o['score']}/100, {o['type'].replace('_', ' ')})" for i, o in enumerate(r.get("options") or [{"text": r["headline"], "score": r["title_score"], "type": "plain_claim"}]))
     (outdir / "captions.md").write_text("\n\n---\n\n".join(
-        f"Clip {r['n']} — {r['ratio']} — {r['category']} — source {r['start']}–{r['end']} ({r['duration']:.1f}s, framing: {r['framing']})\nScore {r['total']}/100 (hook {r['parts']['hook']}, payoff {r['parts']['payoff']}, standalone {r['parts']['standalone']}, finance {r['parts']['finance']}) — {r['reason']}\nLength {r['duration']:.1f}s (source {r['source_len']:.1f}s, {r['trimmed']:.1f}s of pauses removed) · voice clean-up {'on' if r['voice'] else 'off'}\nTitle: {r['headline']} ({r['title_score']}/100) · runner-up: {r['runner_up']} ({r['runner_score']})\nOpens: \"{r['opening']}\"\n\nX caption:\n{r['x_caption']}\n\nTikTok/Shorts/Reels text:\n{r['post_text']}" for r in results))
+        f"Clip {r['n']} — {r['ratio']} — {r['category']} — source {r['start']}–{r['end']} ({r['duration']:.1f}s, framing: {r['framing']})\nScore {r['total']}/100 (hook {r['parts']['hook']}, payoff {r['parts']['payoff']}, standalone {r['parts']['standalone']}, finance {r['parts']['finance']}) — {r['reason']}\nLength {r['duration']:.1f}s (source {r['source_len']:.1f}s, {r['trimmed']:.1f}s of pauses removed) · voice clean-up {'on' if r['voice'] else 'off'}\nHook options (best first):\n{opts_txt(r)}\nOpens: \"{r['opening']}\"\n\nX caption:\n{r['x_caption']}\n\nTikTok/Shorts/Reels text:\n{r['post_text']}" for r in results))
     shutil.rmtree(work, ignore_errors=True)
     return results
 

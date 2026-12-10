@@ -62,5 +62,5 @@ You get each clip as a video, then its X caption as a text message, and the time
 - The bot does not know who is talking. It uses the name you give with `speaker=`. If a call or second voice is on stream, check the clip before posting.
 - 9:16 puts the 16:9 video in the middle on a blurred background (no face-tracking crop yet).
 - Free AI limits can run out. Then it falls back to a simple picker and tells you ("heuristic"). Its picks and hooks are weaker, so read them before posting.
-- Hooks written by the AI are checked only for invented numbers. Read every hook. Quotes are copied word for word from the transcript.
+- Hooks written by the AI are checked against the clip (numbers, names, a real supporting quote, no flipped hedges). Read every hook. Quotes are copied word for word from the transcript.
 - Whisper can mishear (names, tickers like SOL). Check quotes against the audio.

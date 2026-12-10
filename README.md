@@ -14,8 +14,13 @@ Research links: help.opus.pro/docs/article/virality-score, marcandrews.com/opusc
 - The voice gets a light chain before the -14 LUFS pass: 80 Hz high-pass, adaptive light denoise (afftdn), small mud cut and presence lift, 1.5:1 compression. If ffmpeg refuses a step, the bot falls back to the plain cut.
 - The Telegram caption shows the score split into hook, payoff, standalone and finance, plus a one-line reason.
 
-## Look (title card, split screen, captions)
-- The hook title is a black Poppins ExtraBold, all-caps title on a white rounded card (Pillow PNG, `clipper/titlecard.py`), shown for the whole clip, two balanced lines (three only for long titles). 9:16: centred on the frame (type up to 92 px, card up to ~74% wide); if the speaker's chin would sit under the card the crop zooms in up to 1.4x so the face stays above it. 16:9: smaller card in the upper middle, moved just above the captions if a face is up there.
-- Running captions (73 px on 9:16, 65 px on 16:9) show from the first frame, in the safe zone, directly under the card.
-- When two people are reliably in the same frame and both speak, the 9:16 is stacked: left person on top, right person below, card on the seam. Alternating single-person shots keep the normal single tracked crop. `speaker=Host & Guest` adds name tags (top = first name).
+## Hooks (Telegram message, X caption, TikTok text)
+There is no on-screen title any more: the hook lives in the message and the post text. After the clips are picked, one small model call per job writes about 6 hook options per clip (number reveal, contrarian, named authority + reveal, stakes, curiosity gap, story open), each with the exact quote it is built from. The code then checks every option against that clip's own transcript: numbers and names must be in the clip, the quote must be real, a hedge ("could", "I think") can't become a flat claim, a "never" can't be dropped, and AI-sounding words and engagement bait are rejected. Options are 4-8 words, scored 0-100 (specificity, curiosity, stakes, human voice, truth) and ranked; clips in one job are pushed to sound different from each other. Telegram shows the top 3. X caption and TikTok text start with the best hook, then a one-line news sentence. With no model available the bot falls back to verbatim windows of the transcript. Research: `hook-research.md` (round 2).
+
+## Look (split screen, captions)
+- Running captions (73 px on 9:16, 65 px on 16:9) show from the first frame, in the safe zone. 9:16: just under the speaker's chin (clear of the handle badge, inside the safe box); on the seam when two people are stacked. 16:9: lower third.
+- When two people are reliably in the same frame and both speak, the 9:16 is stacked: left person on top, right person below. Alternating single-person shots keep the normal single tracked crop. `speaker=Host & Guest` adds name tags (top = first name).
 - Baked-in flat bars around the picture (letterbox, pillarbox, padding) are cropped away before anything else. The handle badge and name tags are PNG overlays; no libass opaque boxes are used.
+
+## Speed
+Both outputs of a clip render at the same time; x264 `veryfast` at CRF 19; Whisper chunks upload in parallel; the pick call no longer writes titles (a second small call does, only for the chosen clips); a static ffmpeg build is downloaded (about 3 s) instead of apt (about 30 s), with apt as the fallback, while pip installs in parallel. Actions: "Run workflow" has a `warm_install` switch that runs the install steps so you can time them.
