@@ -1,4 +1,6 @@
 """Offline checks of the hook-first pick logic with a fake LLM answer (no keys needed). Run: python scripts/test_pick.py"""
+import os as _os
+for _k in ("GEMINI_API_KEY", "GROQ_API_KEY"): _os.environ.pop(_k, None)   # fully offline: no model calls
 import sys, os; sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from clipper import pick, transcribe, hooks as H
 

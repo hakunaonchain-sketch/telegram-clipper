@@ -8,21 +8,34 @@ from . import tg
 
 JOBS = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "jobs.json"
 HELP = ("Send me a link (YouTube, Google Drive, direct video URL) or a video file under 20 MB.\n\n"
-        "Every clip comes as TWO files, labelled in the chat:\n"
-        "FOR X: 16:9 RAW. The untouched source window: no captions, no hook text, no overlay, natural pauses kept. It comes with a storytelling X caption "
-        "(a 1-2 sentence story hook naming the speaker, then 2-4 exact quotes with speaker labels).\n"
-        "FOR TIKTOK / SHORTS: 9:16 captioned, under 60 s: hook headline, burned-in captions, long pauses shortened. It comes with TikTok/Shorts text and hashtags.\n"
-        "Moments are picked for finance stories: money stakes, crashes, wealth won or lost, candid founder/investor confessions, with a full arc (stakes, tension, payoff).\n\n"
+        "DEFAULT = the @Yonann X clipping system. Every clip comes as:\n"
+        "1. the video: RAW 16:9 (1920x1080), 45-90 s (up to ~110 s if the story needs it), no captions, no hook banner, no pause cutting, natural pacing, about -13 LUFS. It opens on the claim and ends on the punchline.\n"
+        "2. its @Yonann score (0-100): claim 25, stakes 20, revelation 15, contrarian 10, story/punchline 20, clean open 6, length 4. Moments under 50 are skipped, never sent as filler.\n"
+        "3. the X caption to paste: line 1 '<Speaker> says <the surprising claim>' (no period, no hashtags/emoji), a blank line, then 3-4 exact quotes from the clip, each in double quotes as its own paragraph. Every quote is re-checked against the clip's transcript.\n"
+        "4. the self-reply to paste under it: 'ft. @speaker @show'.\n\n"
         "Options in the same message:\n"
-        "story  (long raw 16:9 story clip for X only, 60-150 s, nothing cut; no 9:16 because TikTok/Shorts need under 60 s)\n"
-        "clips=4  (1 to 5)\nspeaker=DegenLotus  (name used in captions; speaker=Host & Guest adds name tags in the two-speaker split on the 9:16)\n"
-        "len=short | len=medium | len=long  (clip length about 15-30 s, 30-45 s or 45-58 s; default: whatever fits best, up to 58 s)\n"
+        "speaker=Simu Liu @SimuLiu  (who is talking: used in the hook and the ft. line; speaker=Host & Guest uses the guest)\n"
+        "show=@KinoTv  (the podcast/show: a handle or a name; goes in the ft. line)\n"
+        "clips=4  (1 to 5)\n"
+        "len=short | len=medium | len=long  (about 25-45 s, 45-70 s or 70-110 s; default 45-90 s)\n"
+        "story  (longer raw 16:9 story clip, 60-150 s, nothing cut)\n"
         "from=20:00 to=45:00  (only look at that part of a long video)\n"
-        "trim=off  (keep every pause in the 9:16; by default long pauses are shortened a little)\n"
-        "raw  (or nocap)  OLD RAW MODE: both files with no captions, hook text, name tags or overlay, dead air and um/uh cut out between words with soft audio fades, "
-        "clips end on the payoff, and after the videos I send the exact transcript of the final cut. Add 'badge' to keep the small @hakuna_clips badge.\n\n"
-        "Examples:\nhttps://drive.google.com/... clips=4 len=short speaker=DegenLotus\nhttps://youtu.be/... story clips=2\n\n"
+        "badge  (keep a small @hakuna_clips watermark; clean by default)\n"
+        "vertical  (or tiktok / shorts / 9:16: ONLY when you want TikTok/Shorts. Uses the older finance pipeline: a raw 16:9 for X plus a captioned 9:16 under 60 s with a 3 s hook, text and hashtags; trim=off keeps every pause there)\n"
+        "raw / nocap  (older raw mode: both ratios, dead air and um/uh cut, transcript sent after each clip)\n\n"
+        "Examples:\nhttps://youtu.be/... speaker=Seth Rogen @Sethrogen show=@ArmchairExpPod clips=3\nhttps://youtu.be/... speaker=Owen Wilson show=Jimmy Kimmel Live len=long\n\n"
         "Replies take about 5 to 15 minutes because I run on free servers. Telegram bots can't download files over 20 MB, so for bigger files upload to Google Drive (share: anyone with the link) and send me the link.")
+
+def y_caption_text(kw):
+    """Telegram caption (<= 1024 chars) of a delivered @Yonann clip: label, length, loudness and the 0-100 score breakdown."""
+    from . import hooks as H
+    pt = kw["parts"]
+    split = " · ".join(f"{n} {pt[n]}/{H.Y_MAX[n]}" for n in H.Y_MAX)
+    lufs = f" · {kw['lufs']:.1f} LUFS" if kw.get("lufs") is not None else ""
+    cap = (f"Clip {kw['n']} · FOR X · 16:9 RAW {kw.get('width', 1920)}x{kw.get('height', 1080)}, no captions, no banner, natural pacing" + (" · STORY" if kw.get("story") else "") + f" · {kw['duration']:.0f}s{lufs} · source {kw['start']}–{kw['end']}\n"
+           f"@Yonann score {kw['total']}/100 ({kw['y']['verdict']})\n{split}\n"
+           f"Why: {kw['reason']}\nOpens: \"{kw['opening']}\"")
+    return cap if len(cap) <= 1000 else cap[:997] + "…"
 
 def send_transcript(chat, kw):
     """Transcript of the final cut: a message if it fits in one (4096 characters), else a .txt file."""
@@ -78,6 +91,13 @@ def process():
             def emit(kind, **kw):
                 if kind in ("status", "error"): tg.send_message(chat, kw["text"])
                 elif kind == "clip":
+                    if kw.get("yonann"):   # default @Yonann X system: raw 16:9 + score + X caption + ft. self-reply
+                        r = tg.send_video(chat, kw["path"], y_caption_text(kw), 1920, 1080)
+                        if not r.get("ok"): tg.send_message(chat, f"Clip {kw['n']} rendered but Telegram refused the upload: {r.get('description')}")
+                        tg.send_message(chat, f"Clip {kw['n']} X caption (paste as the post, with the 16:9 RAW video):\n\n{kw['x_caption']}")
+                        tg.send_message(chat, f"Clip {kw['n']} self-reply (paste as the first reply to that post):\n\n{kw['credit']}")
+                        if kw.get("warnings"): tg.send_message(chat, f"Clip {kw['n']} check before posting:\n- " + "\n- ".join(kw["warnings"]))
+                        return
                     if kw.get("raw"):   # legacy raw mode: both files with nothing on screen, then the plain transcript
                         label = "9:16 (TikTok/Shorts/Reels)" if kw["ratio"] == "9:16" else "16:9 (X/YouTube)"
                         cut = f" · {kw['trimmed']:.1f}s of dead air/filler cut" if kw.get("trimmed", 0) >= 0.2 else ""
@@ -105,7 +125,8 @@ def process():
                         if not kw.get("story"): tg.send_message(chat, f"Clip {kw['n']} TikTok / Shorts / Reels text + hashtags (post with the 9:16 captioned file):\n\n{kw['post_text']}")
             res = pipeline.run(src, opts, work / "out", emit)
             n_clips = len({r["n"] for r in res})
-            if res and opts.get("raw"): tg.send_message(chat, f"Done. {n_clips} raw clip(s), each as 9:16 and 16:9, no captions. Transcript follows each clip.")
+            if res and pipeline.is_x_mode(opts): tg.send_message(chat, f"Done. {n_clips} raw 16:9 clip(s) for X, each with its @Yonann score, X caption and ft. self-reply. Quotes are exact transcript text; check the speaker name (I use speaker=… and don't detect who is talking) and add @handles in the credit if you have them.")
+            elif res and opts.get("raw"): tg.send_message(chat, f"Done. {n_clips} raw clip(s), each as 9:16 and 16:9, no captions. Transcript follows each clip.")
             elif res and opts.get("story"): tg.send_message(chat, f"Done. {n_clips} raw 16:9 story clip(s) for X, each with its X caption. Check that each speaker label is right before posting: I don't detect who is talking, I use the name you gave (speaker=…).")
             elif res: tg.send_message(chat, f"Done. {n_clips} clip(s), each as a 16:9 RAW file for X and a 9:16 captioned file for TikTok/Shorts. Check that each speaker label is right before posting: I don't detect who is talking, I use the name you gave (speaker=…).")
         except Exception as e:

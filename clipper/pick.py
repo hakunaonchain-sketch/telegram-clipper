@@ -70,7 +70,7 @@ def call_groq(prompt, key):
 def _lines_text(lines):
     return "\n".join(f"[{l['id']}] {mmss(l['start'])} {l['text']}" for l in lines)
 
-def llm_candidates(lines, n, speaker, lo=MIN_S, hi=MAX_S, cap=MAX_S):
+def llm_candidates(lines, n, speaker, lo=MIN_S, hi=MAX_S, cap=MAX_S, prompt=None):
     gk, qk = os.environ.get("GEMINI_API_KEY"), os.environ.get("GROQ_API_KEY")
     full = _lines_text(lines)
     cands, used = [], None
@@ -90,7 +90,7 @@ def llm_candidates(lines, n, speaker, lo=MIN_S, hi=MAX_S, cap=MAX_S):
             for ci, ch in enumerate(chunks):
                 if ci and kind == "groq": time.sleep(62)
                 per = min(12, n * 3) if len(chunks) == 1 else max(3, n * 2)
-                j, used = (call_gemini if kind == "gemini" else call_groq)(PROMPT.format(n=per, mn=int(lo), mx=int(min(cap, hi + 4)), speaker=speaker, text=_lines_text(ch)), key)
+                j, used = (call_gemini if kind == "gemini" else call_groq)((prompt or PROMPT).format(n=per, mn=int(lo), mx=int(min(cap, hi + 4)), speaker=speaker, text=_lines_text(ch)), key)
                 out += j.get("clips", [])
             if out: return out, used
         except Exception as e:
@@ -284,3 +284,119 @@ def pick(lines, n, speaker, words=None, length=None, hooks=True):
                     "hook": hook, "ai_hook": ai_hook, "quotes": quotes, "clip_text": clip_text, "i0": f["i0"], "i1": lines[f["b"]]["i1"],
                     "headline": ti["title"], "title_score": ti["title_score"], "options": ti["options"], "runner_up": ti["runner_up"], "runner_score": ti["runner_score"], "title_structure": ti["structure"], "title_source": ti["source"], "opening": f["opening"], "hook_score": f["hook_score"], "why": f["why"], "parts": f["parts"], "total": f["total"], "reason": reason(f["parts"], f["why"], ti)})
     return res, method
+
+
+# =============================================================================================================================================
+# @Yonann X clipping system (default). Research: /workspace/research/yonann-study. Raw 16:9 clips of 45-90 s (median of his 154 video posts: ~51 s, best
+# impressions at 60-90 s), opening on a concrete surprising claim within ~3-5 s and ending on the punchline. Moments are ranked on the 100-point rubric in
+# hooks.py (claim 25, stakes 20, revelation 15, contrarian 10, story/punchline 20, clean open 6, length 4); anything under Y_MIN_SCORE is skipped, never sent.
+# =============================================================================================================================================
+Y_LO, Y_HI, Y_CAP, Y_FLOOR = 45.0, 90.0, 110.0, 30.0   # default window 45-90 s; a story that needs it may run to ~110 s; a complete story under 45 s is only a second pass
+Y_LENGTHS = {"short": (25.0, 45.0), "medium": (45.0, 70.0), "long": (70.0, 110.0), "story": (60.0, 150.0)}   # len=... overrides; `story` = 60-150 s
+MIN_Y = H.Y_MIN_SCORE
+
+def y_window(length):
+    """(lo, hi, cap) in seconds of source time. Nothing is cut out of an X clip, so source length == clip length."""
+    if length in Y_LENGTHS:
+        lo, hi = Y_LENGTHS[length]; return lo, hi, (STORY_MAX_S if length == "story" else hi + 1.0)
+    return Y_LO, Y_CAP, Y_CAP
+
+Y_PROMPT = """You are an X (Twitter) clip editor picking moments from a podcast/interview/stream transcript, copying the method of the top podcast-clip account @Yonann.
+Each line is "[id] m:ss text". Return up to {n} candidate moments, best first. Score every moment on this rubric, then return only the ones that would score 60+ of 100:
+- claim (0-10): the clip OPENS on a concrete, surprising claim a stranger understands with zero context: a specific number or amount, a named person or company, a cost, a refusal, a first-person admission. 10 = "I'm afraid I'm going to die with $10 million I never spent." 0 = a host question, a welcome, vague praise.
+- stakes (0-10): real personal or financial stakes (money lost or won, family, a job, fear, a deal).
+- revelation (0-10): an unexpected revelation or confession (something the audience did not expect or the speaker never said before).
+- contrarian (0-10): a strong, specific take that most people would argue with.
+- story (0-10): a COMPLETE story with a clear punchline or payoff in the last sentence (setup, turn, landing).
+Hard rules:
+- start_line MUST open on the claim itself, within the first 3-5 seconds. NEVER start on the host's question, a lead-in ("so tell me", "what sticks out to you"), a welcome, generic praise, filler ("so", "yeah", "um", "and", "but") or mid-thought. Skip those lines even if the answer follows them.
+- end_line ends the clip on the punchline or payoff, a complete sentence, never mid-thought and never on a question.
+- Length: aim for {mn}-90 seconds of source time (use the timestamps); you may go up to {mx} seconds only when the story needs it. Never exceed {mx}. Moments must not overlap.
+- Skip generic advice, listicle tips, filler small talk, and any setup that only pays off outside the moment.
+- "hook": ONE line in exactly this form: "{speaker} says <the concrete surprising claim, in plain words>". 80-110 characters, no period at the end, no hashtags, no emoji, no question, no engagement bait (no "watch", "thread", "must see"), no cliches (secret, shocking, insane, game-changer, mind-blowing). Use only facts, names and numbers that appear in the lines. Never turn a hedge ("could", "I think") into a flat fact.
+Return ONLY JSON: {{"clips":[{{"start_line":int,"end_line":int,"claim":1-10,"stakes":1-10,"revelation":1-10,"contrarian":1-10,"story":1-10,"hook":"..."}}]}}
+
+TRANSCRIPT:
+{text}"""
+
+def _fit_x(lines, words, c, lo, hi, cap, allow_mid=False):
+    """Validate one proposal against the real transcript: snap the start to a clean claim sentence (never a host question or mid-thought), end on the best complete sentence
+    that gives a clip of lo..hi seconds, score it on the @Yonann rubric. Returns None if nothing valid."""
+    try: a, b0 = int(c["start_line"]), int(c["end_line"])
+    except Exception: return None
+    if not (0 <= a <= b0 < len(lines)): return None
+    best = None
+    for s in range(max(0, a - 2), min(b0, a + 4) + 1):
+        o = H.opener_info(words, lines, s)
+        if (o["mid_thought"] and not allow_mid) or H.is_host_setup(o["text"]): continue
+        for e in range(max(s, b0 - 12), min(len(lines), b0 + 10)):
+            t1 = lines[e]["end"]; d = t1 - o["t0"]
+            if d < lo or d > hi or d > cap - 0.4: continue
+            tx = lines[e]["text"].strip()
+            if not H.TERMINAL.search(tx) or tx.endswith("?"): continue
+            sig = H.y_signals(words, o["i0"], lines[e]["i1"], o["t0"], t1, o["mid_thought"])
+            opt = sig["total"] - 3 * abs(s - a) - 0.05 * abs(d - 65) - (30 if o["mid_thought"] else 0)
+            if best is None or opt > best[0]: best = (opt, s, e, o, sig)
+    if not best: return None
+    _, s, e, o, sig = best
+    llm = {k: c.get(k) for k in H.Y_LLM_KEYS}
+    parts, total = H.y_blend(sig, llm if any(v is not None for v in llm.values()) else None)
+    clip_text = " ".join(l["text"] for l in lines[s:e + 1])
+    top = max(("stakes", "revelation", "contrarian", "story"), key=lambda k: parts[k] / H.Y_MAX[k])
+    return {"a": s, "b": e, "i0": o["i0"], "i1": lines[e]["i1"], "t0": o["t0"], "t1": lines[e]["end"], "clip_text": clip_text, "opening": H.tidy(sig["opening"]), "hook": str(c.get("hook") or "").strip(),
+            "y": {"parts": parts, "total": total, "rules_total": sig["total"], "why": sig["why"], "flags": sig["flags"], "verdict": H.y_verdict(total)}, "total": total, "mid": o["mid_thought"],
+            "category": {"stakes": "stakes", "revelation": "revelation", "contrarian": "contrarian", "story": "story"}[top], "llm": any(v is not None for v in llm.values())}
+
+def heuristic_x(lines, words, n, lo, hi, cap):
+    """No-AI fallback: every clean claim opener scored on the rubric (host questions and filler openers never qualify), ended on its best complete sentence in lo..hi seconds."""
+    out = []
+    for i in range(len(lines)):
+        o = H.opener_info(words, lines, i)
+        if o["mid_thought"] or H.is_host_setup(o["text"]): continue
+        if H.hook_strength(words, o["i0"])[0] < 42: continue
+        ends = []
+        for j in range(i, len(lines)):
+            d = lines[j]["end"] - o["t0"]
+            if d > min(hi, cap - 0.4): break
+            tx = lines[j]["text"].strip()
+            if d >= lo and H.TERMINAL.search(tx) and not tx.endswith("?"): ends.append(j)
+        if not ends: continue
+        ends = ends[::max(1, len(ends) // 5)][:6]
+        top = max(ends, key=lambda j: H.y_signals(words, o["i0"], lines[j]["i1"], o["t0"], lines[j]["end"])["total"] - 0.05 * abs(lines[j]["end"] - o["t0"] - 65))
+        out.append((H.y_signals(words, o["i0"], lines[top]["i1"], o["t0"], lines[top]["end"])["total"], {"start_line": i, "end_line": top}))
+    out.sort(key=lambda x: -x[0])
+    return [c for _, c in out[:max(12, n * 4)]]
+
+def pick_x(lines, n, speaker, words=None, length=None):
+    """-> (picks, method). Picks are the best non-overlapping moments scoring >= MIN_Y on the @Yonann rubric, best first by score, returned in clip order. Empty when everything is filler:
+    then `method` says what the best attempt scored, so the caller can tell the user instead of sending a weak clip."""
+    n = max(1, min(int(n), 5)); lo, hi, cap = y_window(length)
+    if words is None:  # offline callers: rebuild words from the lines
+        words = []
+        for l in lines:
+            toks_ = l["text"].split(); step = (l["end"] - l["start"]) / max(1, len(toks_)); l["i0"] = len(words)
+            for k, t in enumerate(toks_): words.append({"word": t, "start": l["start"] + k * step, "end": l["start"] + (k + 1) * step})
+            l["i1"] = len(words) - 1
+    from . import captions as CP
+    name = CP.parse_speaker(speaker)[0] or "[Speaker]"
+    cands, used = llm_candidates(lines, n, name, lo, hi, cap, Y_PROMPT)
+    method = used or "heuristic (no AI quota available)"
+    def build(lo_, allow_mid):
+        fit = [f for f in (_fit_x(lines, words, c, lo_, hi, cap, allow_mid) for c in cands) if f]
+        seen = {(f["a"], f["b"]) for f in fit}
+        for c in heuristic_x(lines, words, n, lo_, hi, cap):
+            f = _fit_x(lines, words, c, lo_, hi, cap, allow_mid)
+            if f and (f["a"], f["b"]) not in seen: fit.append(f); seen.add((f["a"], f["b"]))
+        return fit
+    fitted = build(lo, False)
+    if not fitted and length is None: fitted = build(Y_FLOOR, False)   # no 45-90 s story anywhere: accept a complete 30-45 s one
+    good = sorted((f for f in fitted if f["total"] >= MIN_Y and f["y"]["rules_total"] >= H.Y_RULES_GATE), key=lambda f: -f["total"])
+    chosen = []
+    for f in good:
+        if all(f["t1"] < c["t0"] - 1 or f["t0"] > c["t1"] + 1 for c in chosen): chosen.append(f)
+        if len(chosen) >= n: break
+    if not chosen:
+        top = max((f["total"] for f in fitted), default=None)
+        return [], method + ("; nothing valid" if top is None else f"; best moment scored {top}/100, below the {MIN_Y} cut-off")
+    chosen.sort(key=lambda f: f["t0"])
+    return chosen, method

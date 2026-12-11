@@ -1,9 +1,49 @@
 # telegram-clipper
+Telegram bot (the first one we built, `@hakunaonchain-sketch/telegram-clipper`) that cuts clips from a podcast/stream link and sends them back for X. Runs free on GitHub Actions (public repo). See SETUP.md.
+
+## DEFAULT: the @Yonann X clipping system (reset of 2026-12-11)
+The default pipeline now copies what the research on **@Yonann** found (`/workspace/research/yonann-study`: 154 original video posts, Jan-Dec 2026; median 51 s, best impressions at 60-90 s, raw unedited 16:9 source video at 1920x1080, loudness measured -12.9 / -13.1 / -16.5 LUFS on his three newest downloaded clips, quote-led captions with the credit in a self-reply). Send a link or a video and you get, per clip:
+1. **The video**: RAW 16:9 (1920x1080), **45-90 s** (a story that needs it may run to ~110 s), no captions, no hook banner, no overlay, **no pause chopping** (the source window exactly as spoken), audio normalised to **-13 LUFS** (no voice filters). Cuts sit on word boundaries with about 120 ms of breath before the first word and 150 ms after the last.
+2. **Its @Yonann score (0-100)**, and the one-line reason.
+3. **The X caption to paste**: line 1 `<Speaker> says <concrete surprising claim>` (about 80-110 characters, no full stop, no hashtags, no emoji, no CTA), a blank line, then **3 (or 4) exact quotes** from the clip, each in double quotes as its own paragraph (about 500-650 characters in total).
+4. **The self-reply to paste under it**: `ft. @speaker @show` (or `ft. Name | @show` when a handle is unknown).
+
+### Moment scoring: the 100-point rubric (`clipper/hooks.py`, `y_signals`, used by `pick.pick_x`)
+| Part | Points | What earns it (computed on the real transcript) |
+|---|---|---|
+| Concrete surprising claim | 25 | the first ~5 s carry a number/amount, a named person or company, a claim verb (paid, lost, refused...), a first-person story open or personal stakes; a host question, a welcome or generic praise ("generous, funny, articulate") costs points |
+| Personal / financial stakes | 20 | money amounts, family/fear/debt/job words, money terms across the clip |
+| Unexpected revelation | 15 | confessions and turns ("I never told", "turned out", "I had no idea", "I almost") |
+| Strong contrarian take | 10 | "everyone thinks / most people ... but", "overrated", "stop doing", "myth" |
+| Complete story + punchline | 20 | ends on a complete sentence (not a question), lands on a payoff, narrative progression (then / but / until), 3+ sentences |
+| Clean open | 6 | does not start on a host question, filler or mid-thought; first sentence lands within ~5 s |
+| Length fit | 4 | 45-90 s full marks, 30-45 s or 90-110 s half |
+When an AI key is available the model also scores the five content parts (1-10) and the code blends them 50/50 with the rule score (a model can lift a part by at most 40% of its maximum, and the rules alone must reach 30), so an over-generous model can never turn filler into a pick. **Anything under 50/100 is skipped**: if nothing in the video scores 50+, the bot says so instead of sending a weak clip (the failure on 2026-12-11 was a Warren Buffett clip that opened on a 10 s host question and 15 s of generic praise). Host set-up questions, welcomes and filler openers can never be the first line of a clip. Evidence for each weight is in the research folder; the weights themselves are our reading of it (assumption, to be tuned on real results).
+
+### Message options
+```
+https://youtu.be/... speaker=Simu Liu @SimuLiu show=@KinoTv clips=3 len=long from=20:00 to=45:00
+```
+- `speaker=Name` (optional `@handle`): used in the hook and the `ft.` line. `speaker=Host & Guest` uses the guest. Without it the hook shows `[Speaker]` and the bot warns you.
+- `show=ShowName` or `show=@handle`: the podcast/show for the `ft.` line.
+- `clips=1..5`, `from=` / `to=`: as before.
+- `len=short | medium | long`: about 25-45 s, 45-70 s or 70-110 s (default 45-90 s, falling back to a complete 30-45 s story only if there is no 45 s one). `story`: 60-150 s raw 16:9, nothing cut.
+- `badge`: add a small `@hakuna_clips` watermark (clean by default).
+- `vertical` (also `tiktok`, `shorts`, `reels`, `9:16`): ONLY when you want TikTok/Shorts. Runs the older finance pipeline below (clips under 60 s: raw 16:9 for X plus a captioned 9:16 with a 3 s hook, text and hashtags). `raw`/`nocap` is the older raw mode (both ratios, dead air cut).
+
+### Caption rules (`clipper/captions.py`, `yonann_caption`)
+Hook: a model line is used only if it starts with the speaker, says it, is 60-125 characters, has no full stop, hashtag, emoji, question, CTA or cliche, and every number in it is in the clip (digit or spoken word). Otherwise the hook is `<Speaker> says "<their own opening words>"`, cut to about 100 characters, and the bot tells you to rewrite it. Quotes: whole transcript sentences (neighbouring sentences are joined, never reworded), opening claim + strongest line + punchline, the closing full stop dropped as in his posts; **every quote is re-verified against the clip's transcript** (`verify_quote`: same words, same order, uninterrupted) and a quote that fails is dropped, never invented or paraphrased.
+
+### Tests
+`python scripts/test_yonann.py` (scorer, host-setup rejection, 45-90 s window and `len` overrides, caption + `ft.` reply with quote verification, options, a real synthetic FFmpeg render checked for 1920x1080, no subtitles/overlay/cuts, -13 LUFS, and the Telegram delivery order), plus the older `test_bot.py`, `test_hooks.py`, `test_layout.py`, `test_pick.py`, `test_platform.py` (legacy `vertical` pipeline), `test_raw.py`.
+Local run: `python -m clipper.pipeline FILE "speaker=Name show=@Show clips=2" --out out-test`.
+
+# Older pipelines (kept for `vertical` / `raw`)
 Telegram bot that cuts 3-5 short clips from a podcast/stream link and returns them with burned-in captions and X captions.
 Runs free on GitHub Actions (public repo). See SETUP.md. Pipeline: `clipper/bot.py` (Telegram) -> `download.py` -> `transcribe.py` (Groq Whisper, local faster-whisper fallback) -> `pick.py` (Gemini/Groq free tiers, heuristic fallback) -> `render.py` (ffmpeg + libass) -> `captions.py`.
-Local test: `python -m clipper.pipeline FILE "9:16 clips=3 speaker=Name from=21:30 to=28:30" --out out-test`; offline checks: `python scripts/test_pick.py`, `python scripts/test_bot.py`.
 
-## Hook-first picking
+
+## Hook-first picking (older finance pipeline)
 `clipper/hooks.py` + `clipper/pick.py`: every clip must open on a standalone hook sentence (number/money, contrarian claim, story cold-open, direct "you", famous name), never on filler ("so", "yeah", "um", "and") or mid-thought, and must end on a complete sentence (the payoff). Score = 40% hook in the first ~3 s, 25% payoff, 15% works without visuals, 20% finance relevance. Each clip is sent with a hook score (0-100), the exact opening line and a 5-8 word on-screen headline. Cuts land on word boundaries.
 Research links: help.opus.pro/docs/article/virality-score, marcandrews.com/opusclip-virality-score-what-it-measures, fluxnote.io/blog/short-form-hook-library-500-viral-videos, blog.redhub.ai/first-3-seconds-of-a-video, reelstck.com/blog/anatomy-of-a-3-second-viral-hook
 

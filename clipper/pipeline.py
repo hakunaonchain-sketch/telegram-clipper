@@ -2,7 +2,7 @@
 import argparse, json, re, shutil, subprocess, sys, traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from . import transcribe as T, pick as P, render as R, captions as C, track, trim as TR, transcript as TS
+from . import transcribe as T, pick as P, render as R, captions as C, hooks as H, track, trim as TR, transcript as TS
 
 def hms(t):
     t = int(round(t)); return f"{t//3600}:{t%3600//60:02d}:{t%60:02d}"
@@ -11,22 +11,35 @@ def parse_time(s):
     parts = [float(x) for x in s.split(":")]
     return sum(p * 60 ** i for i, p in enumerate(reversed(parts)))
 
+# option keys that end a free-text value (speaker=..., show=...)
+_KEYS = r"(?:clips?|n|from|to|speaker|show|len|length|trim|badge)\s*[=:]"
+_FLAGS = r"(?:raw|nocaps?|no-caps?|story|strict|badge|vertical|tiktok|shorts|reels)\b"
+
 def parse_options(text):
-    """'<link> 9:16 clips=4 speaker=DegenLotus from=20:00 to=45:00'"""
-    o = {"ratio": "16:9", "n": 4, "speaker": "Speaker", "from": None, "to": None, "len": None, "trim": True, "raw": False, "badge": False, "story": False}
+    """'<link> speaker=Simu Liu @SimuLiu show=@KinoTv clips=2 len=long from=21:30 to=28:30 badge' (default: the @Yonann X system: raw 16:9, 45-90 s)
+    Flags: `vertical` (or `tiktok`/`shorts`/`9:16`) = also make the captioned 9:16 for TikTok/Shorts (legacy platform-smart pipeline, under 60 s);
+    `story` = 60-150 s raw 16:9; `raw`/`nocap` = legacy raw mode (both ratios, dead air cut); `badge` = small @hakuna_clips watermark."""
+    o = {"ratio": "16:9", "n": 4, "speaker": "Speaker", "show": "", "from": None, "to": None, "len": None, "trim": True, "raw": False, "badge": False, "story": False, "vertical": False}
     if re.search(r"\b9\s*:\s*16\b", text): o["ratio"] = "9:16"
+    if o["ratio"] == "9:16" or re.search(r"\b(vertical|tiktok|tik-tok|shorts|reels)\b", text, re.I): o["vertical"] = True   # explicit request for the TikTok/Shorts version
     if m := re.search(r"\b(?:clips?|n)\s*[=:]\s*(\d)", text, re.I): o["n"] = max(1, min(5, int(m.group(1))))
-    if m := re.search(r"speaker\s*[=:]\s*(.+?)(?=\s+(?:clips?|n|from|to|speaker|len|length|trim|badge)\s*[=:]|\s+(?:raw|nocap|nocaps|no-cap|story|strict)\b|\s+badge\b|\s+9\s*:\s*16|\s+16\s*:\s*9|$)", text, re.I | re.S): o["speaker"] = m.group(1).strip().strip("\"'") or "Speaker"
+    if m := re.search(rf"speaker\s*[=:]\s*(.+?)(?=\s+{_KEYS}|\s+{_FLAGS}|\s+9\s*:\s*16|\s+16\s*:\s*9|$)", text, re.I | re.S): o["speaker"] = m.group(1).strip().strip("\"'") or "Speaker"
+    if m := re.search(rf"\bshow\s*[=:]\s*(.+?)(?=\s+{_KEYS}|\s+{_FLAGS}|\s+9\s*:\s*16|\s+16\s*:\s*9|$)", text, re.I | re.S): o["show"] = m.group(1).strip().strip("\"'")
     if m := re.search(r"\b(?:len|length)\s*[=:]\s*(short|medium|long)\b", text, re.I): o["len"] = m.group(1).lower()
     if re.search(r"\btrim\s*[=:]\s*(off|no|false|0)\b", text, re.I): o["trim"] = False
-    if re.search(r"\b(?:raw|nocaps?|no-caps?)\b", text, re.I): o["raw"] = True          # no captions, no on-screen text; tighter cuts; transcript sent as text
-    if re.search(r"\bbadge\b(?!\s*[=:]\s*(?:off|no|false|0)\b)", text, re.I): o["badge"] = True   # raw mode only: keep the small @hakuna_clips badge
+    if re.search(r"\b(?:raw|nocaps?|no-caps?)\b", text, re.I): o["raw"] = True          # LEGACY raw mode: both ratios, no captions, dead air cut, transcript sent as text
+    if re.search(r"\bbadge\b(?!\s*[=:]\s*(?:off|no|false|0)\b)", text, re.I): o["badge"] = True   # keep the small @hakuna_clips badge
     if re.search(r"\bstory\b", text, re.I): o["story"] = True; o["len"] = "story"; o["raw"] = False   # long raw 16:9 story clip for X only (60-150 s)
     for k in ("from", "to"):
         if m := re.search(rf"\b{k}\s*[=:]\s*([\d:.]+)", text, re.I): o[k] = parse_time(m.group(1))
     return o
 
-def run(source, opts, outdir, emit):
+def is_x_mode(opts):
+    """Default pipeline = the @Yonann X system. Legacy platform-smart (9:16 + 16:9) only when the 9:16 / `vertical` flag or legacy `raw` is given."""
+    return not (opts.get("vertical") or opts.get("raw"))
+
+def _load(source, opts, outdir, emit):
+    """Optional from/to section cut, then transcription. -> (work dir, source, time offset, words, lines)"""
     outdir = Path(outdir); outdir.mkdir(parents=True, exist_ok=True)
     work = outdir / "work"; work.mkdir(exist_ok=True)
     offset = 0.0
@@ -35,12 +48,65 @@ def run(source, opts, outdir, emit):
         cut = work / "section.mp4"
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", str(a)] + (["-t", str(b - a)] if b else []) + ["-i", str(source), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-c:a", "aac", "-b:a", "160k", str(cut)]
         subprocess.run(cmd, check=True); source, offset = cut, a
-    raw = bool(opts.get("raw")); story = bool(opts.get("story"))
     emit("status", text="Transcribing…")
     words, engine = T.transcribe(source, work)
     lines = T.make_lines(words)
-    total = words[-1]["end"]
-    emit("status", text=f"Transcribed {hms(total)} of speech ({len(words)} words, {engine}). Picking moments…")
+    emit("status", text=f"Transcribed {hms(words[-1]['end'])} of speech ({len(words)} words, {engine}). Picking moments…")
+    return work, source, offset, words, lines
+
+def run_x(source, opts, outdir, emit):
+    """@Yonann X system: moments scored on the 100-point rubric (hooks.y_signals), cut as RAW 16:9 (nothing burned in, no pause chopping, natural speech pacing, -13 LUFS),
+    each with its X caption ('<Speaker> says <claim>' + 3-4 verified exact quotes) and the 'ft.' credit self-reply."""
+    outdir = Path(outdir)
+    work, source, offset, words, lines = _load(source, opts, outdir, emit)
+    story = bool(opts.get("story"))
+    picks, method = P.pick_x(lines, opts["n"], opts["speaker"], words, opts.get("len"))
+    if not picks:
+        emit("error", text=f"No moment scored {H.Y_MIN_SCORE}+/100 on the @Yonann rubric, so I sent nothing rather than a weak clip ({method}). "
+                           "Try another episode, narrow it with from=20:00 to=45:00, or relax len=.")
+        return []
+    emit("status", text=f"Picked {len(picks)} moment(s) using {method}. Rendering raw 16:9…")
+    results = []; cap_s = (P.STORY_MAX_S if story else P.Y_CAP)
+    for k, p in enumerate(picks, 1):
+        prev_end = words[p["i0"] - 1]["end"] if p["i0"] > 0 else 0.0
+        t0 = max(0.0, min(p["t0"], max(prev_end + 0.03, p["t0"] - 0.12)))                      # ~120 ms of breath before the first word, never into the previous word
+        nxt = words[p["i1"] + 1]["start"] if p["i1"] + 1 < len(words) else p["t1"] + 0.3
+        t1 = min(max(p["t1"] + 0.05, min(p["t1"] + 0.15, nxt - 0.03)), t0 + cap_s + 1.0)      # ~150 ms after the last word, never into the next one
+        stem = f"clip{k}-{p['category']}"
+        try: crop = R.detect_content(source, t0, t1)   # baked-in black bars are cropped away first
+        except Exception as e: crop = None; print(f"bar detection failed: {str(e)[-120:]}", file=sys.stderr, flush=True)
+        tmp, ln = R.prepare_cut(source, t0, t1, work, stem, cuts=None, voice=False, crop=crop, fade=0.012, lufs=R.X_LUFS)   # one plain cut + loudness normalisation, nothing else
+        try:
+            out = outdir / f"{stem}-X-16x9-raw.mp4"
+            kw = dict(speaker=opts["speaker"], plan={"mode": "full", "info": "X: raw source window, nothing cut or added"}, raw=True, badge=bool(opts.get("badge")))
+            info = R.render_ratio(tmp, ln, words, t0, t1, out, "16:9", work, **kw)
+            for crf in (26, 30):   # Telegram's 50 MB bot upload limit
+                if info["size"] > 48 * 1024 * 1024: info = R.render_ratio(tmp, ln, words, t0, t1, out, "16:9", work, crf=crf, **kw)
+            cap = C.yonann_caption(opts["speaker"], opts.get("show", ""), p["hook"], words, p["i0"], p["i1"])
+            transcript = TS.format_transcript(TS.kept_words(words, t0, t1))
+            (outdir / f"{stem}-transcript.txt").write_text(transcript + "\n")
+            w, h, _ = R.probe(out)
+            res = {"yonann": True, "n": k, "category": p["category"], "start": hms(t0 + offset), "end": hms(t1 + offset), "duration": info["duration"], "path": str(out), "size": info["size"],
+                   "ratio": "16:9", "width": w, "height": h, "lufs": R.measure_lufs(out), "x_caption": cap["caption"], "credit": cap["credit"], "quotes": cap["quotes"], "hook": cap["hook"],
+                   "hook_source": cap["hook_source"], "warnings": cap["warnings"], "y": p["y"], "total": p["y"]["total"], "parts": p["y"]["parts"], "opening": p["opening"],
+                   "reason": "; ".join(p["y"]["why"][:3] + [f"flag: {x}" for x in p["y"]["flags"]]) or "no strong signals", "story": story, "x_raw": True, "last": True, "raw": True,
+                   "transcript": transcript, "framing": info["framing"]}
+            results.append(res); emit("clip", **res)
+        finally:
+            tmp.unlink(missing_ok=True)
+    def ypart(r): return " · ".join(f"{n} {r['parts'][n]}/{H.Y_MAX[n]}" for n in H.Y_MAX)
+    (outdir / "captions.md").write_text("\n\n---\n\n".join(
+        f"Clip {r['n']} — 16:9 raw — {r['category']} — source {r['start']}–{r['end']} ({r['duration']:.1f}s, {r['width']}x{r['height']}, {r['lufs']} LUFS)\n@Yonann score {r['total']}/100 ({r['y']['verdict']}): {ypart(r)}\n"
+        f"Why: {r['reason']}\nOpens: \"{r['opening']}\"\n\nX caption:\n{r['x_caption']}\n\nSelf-reply (credit):\n{r['credit']}" for r in results))
+    shutil.rmtree(work, ignore_errors=True)
+    return results
+
+def run(source, opts, outdir, emit):
+    if is_x_mode(opts): return run_x(source, opts, outdir, emit)   # default: the @Yonann X system
+    # legacy platform-smart pipeline (9:16 captioned + 16:9 raw), only for vertical / 9:16 / raw requests
+    outdir = Path(outdir)
+    raw = bool(opts.get("raw")); story = bool(opts.get("story"))
+    work, source, offset, words, lines = _load(source, opts, outdir, emit)
     picks, method = P.pick(lines, opts["n"], opts["speaker"], words, opts.get("len"), hooks=not raw)
     if not picks:
         emit("error", text="I couldn't find a moment of " + ("60 to 150 seconds" if story else "12 to 58 seconds") + " that opens on a clean, standalone hook sentence and ends on its payoff."); return []

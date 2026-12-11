@@ -1,4 +1,4 @@
-"""Platform-smart output: raw 16:9 for X (no captions/badge/overlay/cuts) + captioned 9:16 for TikTok/Shorts, X storytelling caption, `story` mode, /help and Telegram labels.
+"""LEGACY platform-smart output (now opt-in with `vertical` / 9:16): raw 16:9 for X (no captions/badge/overlay/cuts) + captioned 9:16 for TikTok/Shorts, X storytelling caption, `story` mode, /help and Telegram labels.
 Offline: transcription and picking are stubbed; ffmpeg renders for real. Run: python scripts/test_platform.py"""
 import sys, os, json, subprocess, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -24,7 +24,7 @@ qs = P._pick_quotes(L, {"a": 0, "b": 7, "quote_lines": []}); assert 2 <= len(qs)
 assert len(P._pick_quotes(L, {"a": 0, "b": 7, "quote_lines": [1, 2, 3, 4, 5]})) == 4 and len(P._pick_quotes(L, {"a": 0, "b": 7, "quote_lines": [2]})) >= 2
 # finance-focused story lens in the moment prompt
 assert "ALWAYS FINANCE" in P.PROMPT and "confessions" in P.PROMPT and "vague question openers" in P.PROMPT and "COMPLETE ARC" in P.PROMPT
-h = bot.HELP; assert "FOR X: 16:9 RAW" in h and "FOR TIKTOK / SHORTS: 9:16 captioned" in h and "story" in h and "60-150 s" in h
+h = bot.HELP; assert "RAW 16:9" in h and "vertical" in h and "story" in h and "60-150 s" in h and "@Yonann" in h
 
 tmp = Path(tempfile.mkdtemp())
 subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:d=40:r=15", "-f", "lavfi", "-i", "sine=f=300:d=40,volume=enable='between(t,5,6.4)+between(t,21.5,22.9)':volume=0", "-shortest", "-pix_fmt", "yuv420p", str(tmp / "s.mp4")], check=True)
@@ -50,7 +50,7 @@ def run(opts_text, last_line):
     res = PL.run(tmp / "s.mp4", PL.parse_options(opts_text), tmp / f"o{len(filters)}", lambda kind, **kw: got.append(kw) if kind == "clip" else None)
     return res
 
-filters.clear(); res = run("clips=1 speaker=Bob", 3)
+filters.clear(); res = run("clips=1 speaker=Bob vertical", 3)
 by = {r["ratio"]: r for r in res}; assert set(by) == {"9:16", "16:9"} and by["16:9"]["x_raw"] and not by["9:16"]["x_raw"]
 xf = [n for n in filters if "X-16x9-raw" in n][0]; tf = [n for n in filters if "TikTok-9x16" in n][0]
 g, raw, badge = filters[xf]; assert raw and not badge and "subtitles" not in g and "overlay" not in g, g
@@ -67,13 +67,13 @@ download.fetch = lambda url, work: tmp / "s.mp4"
 def process(text, ln):
     PL.P.pick = lambda *a, **k: ([cand(0, ln)], "stub"); calls.clear()
     bot.JOBS.write_text(json.dumps([{"chat_id": 1, "text": text, "file_id": None}])); bot.process()
-process("https://x clips=1 speaker=Bob", 3)
+process("https://x clips=1 speaker=Bob vertical", 3)
 v = [c for c in calls if c[0] == "video"]; assert len(v) == 2 and "FOR TIKTOK / SHORTS" in v[0][2] and "FOR X" in v[1][2] and "RAW, no captions, no overlay" in v[1][2], v
 msgs = [c[1] for c in calls if c[0] == "msg"]
 assert any(m.startswith("Clip 1 X caption (post with the 16:9 RAW file)") for m in msgs) and any("post with the 9:16 captioned file" in m for m in msgs) and any(m.startswith("Done. 1 clip(s), each as a 16:9 RAW file for X") for m in msgs), msgs
 
 # story mode: one raw 16:9 file, no 9:16, nothing cut, no TikTok text
-filters.clear(); process("https://x story clips=1 speaker=Bob", 6)
+filters.clear(); process("https://x story vertical clips=1 speaker=Bob", 6)
 v = [c for c in calls if c[0] == "video"]; assert len(v) == 1 and "FOR X" in v[0][2] and "STORY" in v[0][2], v
 assert len(filters) == 1; g, raw, badge = list(filters.values())[0]; assert raw and not badge and "subtitles" not in g and "overlay" not in g
 msgs = [c[1] for c in calls if c[0] == "msg"]; assert any("X caption" in m for m in msgs) and not any("TikTok / Shorts / Reels text" in m for m in msgs) and any("story clip(s) for X" in m for m in msgs), msgs

@@ -200,7 +200,9 @@ def _cut_graph(cuts, dur, voice, crop=None, fd=0.012):
     parts.append(f"[ac]{VOICE_CHAIN}[ao]" if voice else "[ac]anull[ao]")
     return ";".join(parts)
 
-def prepare_cut(source, t0, t1, workdir, stem, cuts=None, voice=True, info=None, crop=None, fade=0.012):
+X_LUFS = -13.0   # @Yonann X clips: measured -12.9 / -13.1 / -16.5 LUFS on his three most recent downloaded videos; the bot targets -13
+
+def prepare_cut(source, t0, t1, workdir, stem, cuts=None, voice=True, info=None, crop=None, fade=0.012, lufs=-14.0):
     """Cut once at source quality (optionally dropping the `cuts` pauses, given in seconds relative to t0, and cleaning the voice) and measure loudness once;
     both aspect ratios reuse it. Each optional step falls back to the plain cut if ffmpeg refuses it."""
     workdir = Path(workdir); workdir.mkdir(parents=True, exist_ok=True)
@@ -217,11 +219,11 @@ def prepare_cut(source, t0, t1, workdir, stem, cuts=None, voice=True, info=None,
             done = {"cuts": list(cuts) if use_cuts else [], "voice": use_voice}; break
         except subprocess.CalledProcessError as e:
             print(f"cut step failed (cuts={use_cuts}, voice={use_voice}): {(e.stderr or '')[-300:]}", file=sys.stderr, flush=True)
-    p = subprocess.run(["ffmpeg", "-hide_banner", "-vn", "-i", str(tmp), "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-vn", "-i", str(tmp), "-af", f"loudnorm=I={lufs:g}:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
                        check=True, capture_output=True, text=True)
     m = re.search(r"\{[^{}]*input_i[^{}]*\}", p.stderr, re.S)
     meas = json.loads(m.group(0))
-    ln = (f"loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={meas['input_i']}:measured_TP={meas['input_tp']}:measured_LRA={meas['input_lra']}"
+    ln = (f"loudnorm=I={lufs:g}:TP=-1.5:LRA=11:measured_I={meas['input_i']}:measured_TP={meas['input_tp']}:measured_LRA={meas['input_lra']}"
           f":measured_thresh={meas['input_thresh']}:offset={meas['target_offset']}:linear=true")
     if info is not None: info.update(done)   # what was actually applied
     return tmp, ln
@@ -338,3 +340,11 @@ def render_clip(source, all_words, t0, t1, out_path, ratio="16:9", workdir=None,
         return render_ratio(tmp, ln, all_words, t0, t1, out_path, ratio, workdir, headline, speaker, p9 if ratio == "9:16" else p16, crf)
     finally:
         tmp.unlink(missing_ok=True)
+
+def measure_lufs(path):
+    """Integrated loudness (LUFS) of a rendered file, or None if it has no audio / ffmpeg fails."""
+    try:
+        p = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-vn", "-af", "loudnorm=I=-14:print_format=json", "-f", "null", "-"], capture_output=True, text=True, check=True)
+        m = re.search(r"\{[^{}]*input_i[^{}]*\}", p.stderr, re.S)
+        return float(json.loads(m.group(0))["input_i"])
+    except Exception: return None
