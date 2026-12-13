@@ -1,10 +1,26 @@
-import os, requests
+import os, time, requests
 
 def _base(): return f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}"
 
+def _post(url, tries=4, **kw):
+    """Telegram calls retry on connection resets / 429 / 5xx (a reset on the final message crashed the Dec 13 run)."""
+    last = None
+    for k in range(tries):
+        try:
+            for f in (kw.get("files") or {}).values():
+                if hasattr(f, "seek"): f.seek(0)
+            r = requests.post(url, **kw)
+            if r.status_code == 429 or r.status_code >= 500:
+                try: wait = r.json().get("parameters", {}).get("retry_after")
+                except Exception: wait = None
+                last = RuntimeError(f"HTTP {r.status_code}"); time.sleep(min(30, wait or 3 * (k + 1))); continue
+            return r
+        except requests.RequestException as e:
+            last = e; time.sleep(3 * (k + 1))
+    raise last
+
 def api(method, **params):
-    r = requests.post(f"{_base()}/{method}", json=params, timeout=60)
-    return r.json()
+    return _post(f"{_base()}/{method}", json=params, timeout=60).json()
 
 def send_message(chat_id, text):
     for i in range(0, len(text), 4000):
@@ -12,14 +28,12 @@ def send_message(chat_id, text):
 
 def send_video(chat_id, path, caption=None, width=None, height=None):
     with open(path, "rb") as f:
-        r = requests.post(f"{_base()}/sendVideo", data={"chat_id": chat_id, "caption": (caption or "")[:1000], "supports_streaming": "true",
-                          **({"width": width, "height": height} if width else {})}, files={"video": f}, timeout=600)
-    return r.json()
+        return _post(f"{_base()}/sendVideo", data={"chat_id": chat_id, "caption": (caption or "")[:1000], "supports_streaming": "true",
+                     **({"width": width, "height": height} if width else {})}, files={"video": f}, timeout=600).json()
 
 def send_document(chat_id, path, caption=None):
     with open(path, "rb") as f:
-        r = requests.post(f"{_base()}/sendDocument", data={"chat_id": chat_id, "caption": (caption or "")[:1000]}, files={"document": f}, timeout=300)
-    return r.json()
+        return _post(f"{_base()}/sendDocument", data={"chat_id": chat_id, "caption": (caption or "")[:1000]}, files={"document": f}, timeout=300).json()
 
 def get_updates(offset=None):
     return api("getUpdates", timeout=0, allowed_updates=["message"], **({"offset": offset} if offset else {}))

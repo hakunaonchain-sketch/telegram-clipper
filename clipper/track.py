@@ -1,4 +1,4 @@
-"""Speaker-following crop for 9:16. Samples a few frames per second, finds faces (OpenCV YuNet, Haar fallback), picks the speaker
+"""Face DETECTION only (used to keep subtitles off faces). There is no crop/reframe code: output is always the full 16:9 frame. Speaker-following crop for 9:16. Samples a few frames per second, finds faces (OpenCV YuNet, Haar fallback), picks the speaker
 (mouth-region motion when 2+ faces, else the largest/most central), then builds a smooth pan: EMA + deadzone + max pan speed.
 Never raises: any failure returns mode='center' so the clip is still rendered with a centre crop."""
 import subprocess, sys
@@ -94,36 +94,6 @@ def _median(vals, r=2):
         out.append(w[len(w) // 2])
     return out
 
-def smooth_path(targets, dt_s, cw, W, dur, step=0.5):
-    """targets: per-sample cx in source px (or None). Returns keyframes [(t, x_left)] every `step` s. EMA + deadzone + max pan speed."""
-    first = next((v for v in targets if v is not None), None)
-    if first is None: return None
-    n = int(dur * 20) + 1; cur = first; moving = False; held = 0.0; last_t = first
-    path = []
-    dz = 0.07 * cw
-    for k in range(n):
-        t = k / 20.0
-        idx = t / dt_s; i0 = int(idx); i1 = min(i0 + 1, len(targets) - 1); i0 = min(i0, len(targets) - 1)
-        a, b = targets[i0], targets[i1]
-        if a is not None and b is not None: tgt = a + (b - a) * (idx - int(idx))
-        elif a is not None or b is not None: tgt = a if a is not None else b
-        else: tgt = None
-        if tgt is None:
-            held += 1 / 20.0; tgt = last_t   # face lost: hold position (never drift or jump)
-        else: held = 0.0; last_t = tgt
-        err = tgt - cur
-        if not moving and abs(err) > dz: moving = True
-        if moving and abs(err) < 0.25 * dz: moving = False
-        if moving:
-            vmax = (1.6 if abs(err) > 0.9 * cw else 0.45) * cw / 20.0   # fast pan only for a speaker switch
-            step_px = max(-vmax, min(vmax, 0.12 * err))
-            cur += step_px
-        path.append(cur)
-    out = []
-    for j in range(int(dur / step) + 2):
-        t = j * step; k = min(int(t * 20), len(path) - 1)
-        out.append((round(t, 3), max(0.0, min(W - cw, path[k] - cw / 2))))
-    return out
 
 def analyse(video, dur):
     """Detect + choose the speaker once per clip. -> {'ok': bool, 'targets': [(x, y) | None] per sample in source px, 'W', 'H', 'info'}. Never raises."""
@@ -160,84 +130,5 @@ def analyse(video, dur):
         an["ok"] = False; an["info"] = f"tracking failed ({type(e).__name__}: {str(e)[:100]})"
         log(an["info"]); return an
 
-def make_plan(an, cw, ch, dur, track_y=False):
-    """Crop window cw x ch inside the source, following the speaker. Same smoothing for every ratio: EMA + deadzone + max pan speed.
-    -> {'mode': 'tracked'|'center'|'full', 'keys': [(t, x)], 'ykeys': [(t, y)] | None, 'cw', 'ch', 'info'}"""
-    plan = {"mode": "center", "keys": None, "ykeys": None, "cw": cw, "ch": ch, "info": an.get("info", "")}
-    try:
-        if not an.get("ok"): return plan
-        W, H = an["W"], an["H"]
-        if cw > W or ch > H: plan["info"] += "; crop larger than source"; return plan
-        xs = [None if v is None else v[0] for v in an["targets"]]
-        keys = smooth_path(xs, 1.0 / SAMPLE_FPS, cw, W, dur)
-        if keys is None: plan["info"] += "; no usable face"; return plan
-        plan.update(mode="tracked", keys=keys)
-        cys = sorted(v[1] for v in an["targets"] if v is not None); hs = sorted(v[2] for v in an["targets"] if v is not None)
-        plan["face_src"] = (cys[len(cys) // 2], hs[len(hs) // 2])   # median face centre-y and height in source px, used to place captions clear of the face
-        if track_y and ch < H:
-            ys = [None if v is None else v[1] + 0.1 * ch for v in an["targets"]]   # keep the face in the upper-middle of the frame, not dead centre
-            plan["ykeys"] = smooth_path(ys, 1.0 / SAMPLE_FPS, ch, H, dur)
-        plan["info"] += f", pan {min(k[1] for k in keys):.0f}-{max(k[1] for k in keys):.0f}px"
-        return plan
-    except Exception as e:
-        plan.update(mode="center", keys=None, ykeys=None); plan["info"] = f"tracking failed ({type(e).__name__}: {str(e)[:100]})"
-        log(plan["info"]); return plan
-
-def crop_x_expr(keys):
-    """ffmpeg expression for a piecewise-linear x(t) through the keyframes (commas escaped for a filtergraph)."""
-    terms = []
-    for (t0, x0), (t1, x1) in zip(keys, keys[1:]):
-        if t1 <= t0: continue
-        terms.append(f"gte(t,{t0:.2f})*lt(t,{t1:.2f})*({x0:.1f}+({x1 - x0:.2f})*(t-{t0:.2f})/{t1 - t0:.2f})")
-    terms.append(f"gte(t,{keys[-1][0]:.2f})*{keys[-1][1]:.1f}")
-    def tree(ts):   # balanced parentheses: ffmpeg's expression parser nests ~100 deep at most, a flat sum of 100+ terms fails
-        if len(ts) == 1: return ts[0]
-        m = len(ts) // 2
-        return "(" + tree(ts[:m]) + "+" + tree(ts[m:]) + ")"
-    return tree(terms)
 
 
-def detect_split(an, sw, sh, min_share=0.2):
-    """Two distinct speakers in the SAME frame, reliably? -> None or {'A': {'xs','cy','h'}, 'B': {...}, 'ch', 'cw', 'sep', 'why'}; A = left person (top panel), B = right (bottom).
-    Needs: two stable slots (1-D clustering of face x), both present in >= 50% of samples and together in >= 40%, similar size, big enough, apart from each other, and both
-    actually speaking (>= min_share of the mouth activity each). Alternating single-person shots never qualify (the two are never in frame together)."""
-    try:
-        faces = an.get("faces") or []
-        n = len(faces)
-        if not an.get("ok") or n < 8: return None
-        allx = sorted(f[0] for fs in faces for f in fs)
-        if len(allx) < 8: return None
-        c1, c2 = allx[len(allx) // 6], allx[-1 - len(allx) // 6]
-        if c2 - c1 < 0.12 * sw: return None
-        for _ in range(8):   # 1-D k-means, k=2
-            g1 = [x for x in allx if abs(x - c1) <= abs(x - c2)]; g2 = [x for x in allx if abs(x - c1) > abs(x - c2)]
-            if not g1 or not g2: return None
-            c1, c2 = sum(g1) / len(g1), sum(g2) / len(g2)
-        sep = c2 - c1
-        slot = {0: [], 1: []}; act = {0: 0.0, 1: 0.0}
-        xs = {0: [None] * n, 1: [None] * n}
-        ys = {0: [], 1: []}; hs = {0: [], 1: []}
-        for i, fs in enumerate(faces):
-            best = {}
-            for f in fs:
-                k = 0 if abs(f[0] - c1) <= abs(f[0] - c2) else 1
-                if abs(f[0] - (c1, c2)[k]) > 0.45 * sep: continue
-                if k not in best or f[2] > best[k][2]: best[k] = f   # largest face in the slot
-            for k, f in best.items():
-                xs[k][i] = f[0]; ys[k].append(f[1]); hs[k].append(f[2]); act[k] += f[3]
-        pres = {k: sum(v is not None for v in xs[k]) / n for k in (0, 1)}
-        both = sum(1 for i in range(n) if xs[0][i] is not None and xs[1][i] is not None) / n
-        if min(pres.values()) < 0.5 or both < 0.4: return None
-        med = lambda v: sorted(v)[len(v) // 2]
-        h0, h1 = med(hs[0]), med(hs[1])
-        if not (0.5 <= h0 / h1 <= 2.0) or min(h0, h1) < 0.07 * sh or max(h0, h1) > 0.45 * sh: return None
-        tot = act[0] + act[1]
-        if tot <= 0 or min(act[0], act[1]) / tot < min_share: return None
-        fh = (h0 + h1) / 2
-        ch = min(float(sh), max(0.45 * sh, 3.0 * fh)); ch = int(ch // 2 * 2)
-        cw = int(ch * 9 / 8 // 2 * 2)   # panel 1080x960
-        if cw > sw or sep < 0.7 * cw: return None
-        A = {"xs": _median(xs[0]), "cy": med(ys[0]), "h": h0}; B = {"xs": _median(xs[1]), "cy": med(ys[1]), "h": h1}
-        return {"A": A, "B": B, "ch": ch, "cw": cw, "sep": sep, "why": f"two speakers in frame (present {pres[0]:.0%}/{pres[1]:.0%}, together {both:.0%}, speech share {act[0]/tot:.0%}/{act[1]/tot:.0%})"}
-    except Exception as e:
-        log("split detection failed:", repr(e)[:120]); return None

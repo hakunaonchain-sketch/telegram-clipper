@@ -1,3 +1,7 @@
+# ClipCut (telegram-clipper): elite clipping brief
+
+Since Dec 13 2026 the bot follows Hakuna's elite clipping brief word for word. The exact brief text is clipper/brief_verbatim.md and is the system prompt for both the selection pass and the first-time-viewer review. clipper/elite.py also enforces each section in code: 16:9 1920x1080 only (a vertical or square source gets the section-1 notice), whole-transcript analysis with no fixed clip count, sentence-boundary cuts with a transcript diff proving no meaning-changing word is dropped or reordered, 20-180 s tiers, word-for-word subtitles kept off faces, the section-7 clip card, and the section-8 QC that rejects failing clips and says why. Tests: python scripts/test_elite.py. Optional secret YT_COOKIES (cookies.txt text) for when YouTube bot-checks GitHub's servers.
+
 # telegram-clipper
 Telegram bot (the first one we built, `@hakunaonchain-sketch/telegram-clipper`) that cuts clips from a podcast/stream link and sends them back for X. Runs free on GitHub Actions (public repo). See SETUP.md.
 
