@@ -14,8 +14,9 @@ on:
         type: boolean
         default: false
 concurrency:
-  group: clipper-${{ github.run_id }}   # every link gets its own run; nothing queues behind another link
+  group: clipper          # one clipping job at a time, so parallel jobs never fight over the shared free AI limits
   cancel-in-progress: false
+  queue: max              # later links wait their turn (up to 100) instead of being cancelled
 jobs:
   clip:
     runs-on: ubuntu-latest
@@ -45,7 +46,7 @@ jobs:
           PIP=$!
           mkdir -p "$HOME/ffbin"
           ( curl -fsSL --retry 3 -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip && unzip -qo /tmp/deno.zip -d "$HOME/ffbin" ) || echo "deno unavailable (only matters for some YouTube links)"
-          if curl -fsSL --retry 3 -o /tmp/ff.tar.xz https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz \
+          if for u in ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz ffmpeg-master-latest-linux64-gpl.tar.xz; do curl -fsSL --retry 2 -o /tmp/ff.tar.xz https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$u && break; done \
              && tar -xJf /tmp/ff.tar.xz -C /tmp --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' \
              && mv /tmp/ffmpeg-*/bin/ffmpeg /tmp/ffmpeg-*/bin/ffprobe "$HOME/ffbin/" \
              && "$HOME/ffbin/ffmpeg" -hide_banner -filters | grep -q " subtitles " && "$HOME/ffbin/ffmpeg" -hide_banner -encoders | grep -q libx264; then

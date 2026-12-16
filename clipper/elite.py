@@ -15,7 +15,7 @@ ZOOM = 0.06            # section 5C: subtle zoom only
 FONT_SIZE = 60
 YELLOW = r"{\c&H0000D7FF&}"
 WHITE = r"{\c&H00FFFFFF&}"
-SEL_MODELS = os.environ.get("ELITE_MODEL", "gemini-3.5-flash,gemini-flash-latest").split(",")
+SEL_MODELS = os.environ.get("ELITE_MODEL", "gemini-3-flash-preview,gemini-flash-latest").split(",")   # gemini-3.5-flash dropped: it hangs or returns 429/503
 LITE_MODELS = os.environ.get("ELITE_LITE_MODEL", "gemini-3.5-flash-lite,gemini-flash-lite-latest").split(",")   # last resort: on a 2-h episode lite proposed 1 moment
 GROQ_MODELS = os.environ.get("GROQ_LLM_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(",")
 
@@ -43,7 +43,8 @@ GROQ_TPM = int(os.environ.get("GROQ_TPM", "8000"))       # free tier tokens per 
 GROQ_CHARS_PER_TOKEN = 3.4                               # measured: Groq counted 22,091 tokens for 79,464 chars
 GEMINI_TIMEOUT_LONG = int(os.environ.get("GEMINI_TIMEOUT_LONG", "150"))    # whole-episode selection (measured 38 s on a 54-min episode)
 GEMINI_TIMEOUT_SHORT = int(os.environ.get("GEMINI_TIMEOUT_SHORT", "60"))  # review and smaller requests
-_GEMINI_DOWN_UNTIL = 0.0                                 # after every Gemini model fails, skip Gemini for a while (long-running bot)
+_GEMINI_SKIP = {}                                        # (key index, model) -> time until which it is skipped; per model, so one bad model never blocks the others
+LLM_DEADLINE = time.time() + float(os.environ.get("LLM_BUDGET_MIN", "22")) * 60   # keep retrying busy models until here, then fail cleanly
 _GROQ_STATE = {}                                         # model -> (time, remaining tokens) from the last response headers
 
 def _as_obj(j, key):
@@ -65,32 +66,44 @@ def _reset_s(v):
         mm = re.match(r"(?:(\d+)m)?([\d.]+)s", v or ""); return (int(mm.group(1) or 0) * 60 + float(mm.group(2))) if mm else None
     except Exception: return None
 
+_LIMIT_HIT = {"n": 0}   # 429/503/timeouts seen in the current llm() call: if everything was busy, llm() waits and tries again
+
 def _gemini(system, user, max_tokens, models=None, mark_down=True):
-    global _GEMINI_DOWN_UNTIL
     keys = [k for k in (os.environ.get("GEMINI_API_KEY"), os.environ.get("GEMINI_API_KEY_2")) if k]
     if not keys: raise RuntimeError("no Gemini key")
-    if mark_down and time.time() < _GEMINI_DOWN_UNTIL: raise RuntimeError("Gemini failed a few minutes ago, skipping it")
-    last = "?"
-    cap = min(GEMINI_TIMEOUT_LONG, 45 + len(user) / 1500) if len(user) > 30000 else GEMINI_TIMEOUT_SHORT   # ~95 s for 1 h, ~140 s for 2 h of transcript
-    for gk, m in [(k, m) for m in (models or SEL_MODELS) for k in keys]:
-        m = m.strip()
-        for attempt in range(2):
-            try:
-                r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", params={"key": gk}, timeout=(10, cap),
-                                  json={"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
-                                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2, "maxOutputTokens": max_tokens}})
-            except requests.Timeout:
-                last = f"{m}: timeout"; break                      # a model that hangs once usually hangs again: next model
-            except requests.RequestException as e:
-                last = f"{m}: {type(e).__name__}"; time.sleep(3); continue
-            if r.status_code == 200:
-                try: return _json_from(r.json()["candidates"][0]["content"]["parts"][0]["text"]), f"gemini:{m}"
-                except Exception as e: last = f"{m}: bad JSON {repr(e)[:80]}"; continue
-            last = f"{m}: HTTP {r.status_code}"
-            if r.status_code in (500, 503) and attempt == 0: time.sleep(3); continue
-            break
-        log("elite llm:", last)
-    if mark_down: _GEMINI_DOWN_UNTIL = time.time() + 300
+    last = "every Gemini model is cooling down after a failure"
+    long = len(user) > 30000
+    cap = min(GEMINI_TIMEOUT_LONG, 60 + len(user) / 1200) if long else GEMINI_TIMEOUT_SHORT   # ~120 s for 1 h, ~180 s for 2 h of transcript
+    now = time.time()
+    order = [m.strip() for m in (models or SEL_MODELS)]
+    for m in order:
+        for ki, gk in enumerate(keys):
+            if _GEMINI_SKIP.get((ki, m), 0) > now: continue
+            for attempt in range(2):
+                t0 = time.time()
+                try:
+                    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", params={"key": gk}, timeout=(10, cap),
+                                      json={"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
+                                            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2, "maxOutputTokens": max_tokens}})
+                except requests.Timeout:
+                    last = f"{m}: timeout after {time.time() - t0:.0f}s"; _LIMIT_HIT["n"] += 1
+                    for kk in range(len(keys)): _GEMINI_SKIP[(kk, m)] = time.time() + 120
+                    break                                                    # a model that hangs once usually hangs again: next model
+                except requests.RequestException as e:
+                    last = f"{m}: {type(e).__name__}"; time.sleep(3); continue
+                if r.status_code == 200:
+                    try: return _json_from(r.json()["candidates"][0]["content"]["parts"][0]["text"]), f"gemini:{m}"
+                    except Exception as e: last = f"{m}: bad JSON {repr(e)[:80]}"; continue
+                last = f"{m}: HTTP {r.status_code}"
+                if r.status_code in (429, 500, 503): _LIMIT_HIT["n"] += 1
+                if r.status_code in (500, 503) and attempt == 0: time.sleep(3); continue
+                if r.status_code == 429:
+                    _GEMINI_SKIP[(ki, m)] = time.time() + 60
+                    if ki == 0 and len(keys) > 1 and keys[0] != keys[1]: continue   # try the second key on this model
+                elif r.status_code in (500, 503): _GEMINI_SKIP[(ki, m)] = time.time() + 30
+                elif r.status_code == 404: _GEMINI_SKIP[(ki, m)] = time.time() + 3600
+                break
+            log("elite llm:", last)
     raise RuntimeError(last)
 
 def _groq(system, user, max_out, models=None):
@@ -116,6 +129,7 @@ def _groq(system, user, max_out, models=None):
                 except Exception as e: last = f"{m}: bad JSON {repr(e)[:80]}"; continue
             last = f"{m}: HTTP {r.status_code} {r.text[:120]}"
             if r.status_code == 429:
+                _LIMIT_HIT["n"] += 1
                 w = _reset_s(r.headers.get("retry-after", "") + "s") or _reset_s(r.headers.get("x-ratelimit-reset-tokens")) or 20
                 if w > 120: break                                   # daily cap, not the per-minute one: next model
                 log(f"elite llm: {m} rate-limited, waiting {w:.0f}s"); time.sleep(w + 1); continue
@@ -124,9 +138,7 @@ def _groq(system, user, max_out, models=None):
         log("elite llm:", last)
     raise RuntimeError(last)
 
-def llm(system, user, max_tokens=24000, groq_out=3000, groq_models=None):
-    """Brief as the system prompt (verbatim), task + transcript as the user turn. Gemini first (whole input), Groq fallback.
-    Raises TooBig when Gemini is unavailable and the input is too large for one Groq free-tier request; callers then split it."""
+def _llm_once(system, user, max_tokens, groq_out, groq_models):
     try: return _gemini(system, user, max_tokens)
     except Exception as e: gerr = str(e)
     try: return _groq(system, user, groq_out, groq_models)
@@ -134,6 +146,22 @@ def llm(system, user, max_tokens=24000, groq_out=3000, groq_models=None):
     except Exception as e: qerr = str(e)
     try: return _gemini(system, user, max_tokens, LITE_MODELS, mark_down=False)
     except Exception as e: raise RuntimeError(f"no AI model answered (Gemini: {gerr[:120]}; Groq: {qerr[:160]}; Gemini lite: {str(e)[:80]})")
+
+def llm(system, user, max_tokens=24000, groq_out=3000, groq_models=None):
+    """Brief as the system prompt (verbatim), task + transcript as the user turn.
+    Order: Gemini flash models (whole input) -> Groq -> Gemini lite. If every model was busy (429/503/timeout), wait and go round again
+    until LLM_DEADLINE instead of failing the job. Raises TooBig when Gemini is unavailable and the input is too large for one Groq request."""
+    wait = 20
+    while True:
+        _LIMIT_HIT["n"] = 0
+        try: return _llm_once(system, user, max_tokens, groq_out, groq_models)
+        except TooBig: raise
+        except RuntimeError as e:
+            left = LLM_DEADLINE - time.time()
+            if _LIMIT_HIT["n"] == 0 or left < wait + 30: raise
+            log(f"elite llm: all models busy, retrying in {wait}s ({left / 60:.0f} min of AI budget left)")
+            time.sleep(wait); wait = min(60, wait * 2)
+            for k in list(_GEMINI_SKIP): _GEMINI_SKIP.pop(k, None)   # give every model a fresh chance on the next round
 
 # ---------------------------------------------------------------- section 3: sentence units from word timestamps
 def sentences(words):
