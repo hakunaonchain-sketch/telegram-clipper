@@ -15,7 +15,7 @@ ZOOM = 0.06            # section 5C: subtle zoom only
 FONT_SIZE = 60
 YELLOW = r"{\c&H0000D7FF&}"
 WHITE = r"{\c&H00FFFFFF&}"
-SEL_MODELS = os.environ.get("ELITE_MODEL", "gemini-3.5-flash,gemini-3.1-flash,gemini-2.5-flash,gemini-3.5-flash-lite,gemini-2.5-flash-lite").split(",")
+SEL_MODELS = os.environ.get("ELITE_MODEL", "gemini-3.5-flash,gemini-flash-latest,gemini-3.5-flash-lite,gemini-flash-lite-latest").split(",")
 GROQ_MODELS = os.environ.get("GROQ_LLM_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(",")
 
 def log(*a): print(*a, file=sys.stderr, flush=True)
@@ -35,37 +35,99 @@ def _json_from(text):
     m = re.search(r"\{.*\}", text.strip(), re.S)
     return json.loads(m.group(0) if m else text)
 
-def llm(system, user, max_tokens=24000):
-    """Brief as the system prompt (verbatim), task + transcript as the user turn. Gemini first, Groq fallback."""
-    gk, qk = os.environ.get("GEMINI_API_KEY"), os.environ.get("GROQ_API_KEY")
-    last = "no API key"
-    if gk:
-        for m in SEL_MODELS:
-            m = m.strip()
-            for attempt in range(2):
-                try:
-                    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", params={"key": gk}, timeout=300,
-                                      json={"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
-                                            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2, "maxOutputTokens": max_tokens}})
-                except requests.RequestException as e:
-                    last = f"{m}: {type(e).__name__}"; time.sleep(3); continue
-                if r.status_code == 200:
-                    try: return _json_from(r.json()["candidates"][0]["content"]["parts"][0]["text"]), f"gemini:{m}"
-                    except Exception as e: last = f"{m}: bad JSON {repr(e)[:80]}"; continue
-                last = f"{m}: HTTP {r.status_code}"
-                if r.status_code in (429, 500, 503) and attempt == 0: time.sleep(8); continue
-                break
-            log("elite llm:", last)
-    if qk and len(user) < 90000:
-        for m in GROQ_MODELS:
+class TooBig(RuntimeError):
+    """The request is larger than the Groq free tier allows in one minute (8,000 tokens), so the caller must split it."""
+
+GROQ_TPM = int(os.environ.get("GROQ_TPM", "8000"))       # free tier tokens per minute per model
+GROQ_CHARS_PER_TOKEN = 3.4                               # measured: Groq counted 22,091 tokens for 79,464 chars
+_GEMINI_DOWN_UNTIL = 0.0                                 # after every Gemini model fails, skip Gemini for a while (long-running bot)
+_GROQ_STATE = {}                                         # model -> (time, remaining tokens) from the last response headers
+
+def _as_obj(j, key):
+    """Models sometimes return a bare list instead of {key: [...]}."""
+    if isinstance(j, list): return {key: j}
+    return j if isinstance(j, dict) else {key: []}
+
+def _groq_est(system, user, max_out): return int((len(system) + len(user)) / GROQ_CHARS_PER_TOKEN) + max_out + 50
+
+def _groq_wait(m, need):
+    t, rem = _GROQ_STATE.get(m, (0.0, GROQ_TPM))
+    avail = min(GROQ_TPM, rem + (time.time() - t) * GROQ_TPM / 60.0)
+    if avail < need:
+        w = (need - avail) / GROQ_TPM * 60.0 + 1.0
+        log(f"elite llm: pacing {w:.0f}s for the Groq free-tier token limit"); time.sleep(w)
+
+def _reset_s(v):
+    try:
+        mm = re.match(r"(?:(\d+)m)?([\d.]+)s", v or ""); return (int(mm.group(1) or 0) * 60 + float(mm.group(2))) if mm else None
+    except Exception: return None
+
+def _gemini(system, user, max_tokens):
+    global _GEMINI_DOWN_UNTIL
+    gk = os.environ.get("GEMINI_API_KEY")
+    if not gk: raise RuntimeError("no Gemini key")
+    if time.time() < _GEMINI_DOWN_UNTIL: raise RuntimeError("Gemini failed a few minutes ago, skipping it")
+    last = "?"
+    for m in SEL_MODELS:
+        m = m.strip()
+        for attempt in range(2):
+            try:
+                r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", params={"key": gk}, timeout=(240 if len(user) > 30000 else 100),
+                                  json={"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
+                                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2, "maxOutputTokens": max_tokens}})
+            except requests.Timeout:
+                last = f"{m}: timeout"; break                      # a model that hangs once usually hangs again: next model
+            except requests.RequestException as e:
+                last = f"{m}: {type(e).__name__}"; time.sleep(3); continue
+            if r.status_code == 200:
+                try: return _json_from(r.json()["candidates"][0]["content"]["parts"][0]["text"]), f"gemini:{m}"
+                except Exception as e: last = f"{m}: bad JSON {repr(e)[:80]}"; continue
+            last = f"{m}: HTTP {r.status_code}"
+            if r.status_code in (429, 500, 503) and attempt == 0: time.sleep(8); continue
+            break
+        log("elite llm:", last)
+    _GEMINI_DOWN_UNTIL = time.time() + 600
+    raise RuntimeError(last)
+
+def _groq(system, user, max_out):
+    qk = os.environ.get("GROQ_API_KEY")
+    if not qk: raise RuntimeError("no Groq key")
+    need = _groq_est(system, user, max_out)
+    if need > GROQ_TPM - 300: raise TooBig(f"about {need} tokens, over the Groq free-tier {GROQ_TPM} per minute")
+    last = "?"
+    for m in GROQ_MODELS:
+        m = m.strip()
+        for attempt in range(4):
+            _groq_wait(m, need)
             try:
                 r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {qk}"}, timeout=300,
-                                  json={"model": m.strip(), "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": 0.2, "response_format": {"type": "json_object"}})
-                if r.status_code == 200: return _json_from(r.json()["choices"][0]["message"]["content"]), f"groq:{m.strip()}"
-                last = f"{m}: HTTP {r.status_code}"
-            except Exception as e: last = f"{m}: {repr(e)[:80]}"
-            log("elite llm:", last)
-    raise RuntimeError(f"no AI model answered ({last})")
+                                  json={"model": m, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user + "\n(Answer in JSON.)"}],
+                                        "temperature": 0.2, "max_completion_tokens": max_out, "response_format": {"type": "json_object"}})
+            except Exception as e:
+                last = f"{m}: {repr(e)[:80]}"; time.sleep(3); continue
+            try: _GROQ_STATE[m] = (time.time(), float(r.headers.get("x-ratelimit-remaining-tokens")))
+            except Exception: _GROQ_STATE[m] = (time.time(), 0.0)
+            if r.status_code == 200:
+                try: return _json_from(r.json()["choices"][0]["message"]["content"]), f"groq:{m}"
+                except Exception as e: last = f"{m}: bad JSON {repr(e)[:80]}"; continue
+            last = f"{m}: HTTP {r.status_code} {r.text[:120]}"
+            if r.status_code == 429:
+                w = _reset_s(r.headers.get("retry-after", "") + "s") or _reset_s(r.headers.get("x-ratelimit-reset-tokens")) or 20
+                if w > 120: break                                   # daily cap, not the per-minute one: next model
+                log(f"elite llm: {m} rate-limited, waiting {w:.0f}s"); time.sleep(w + 1); continue
+            if r.status_code == 400 and "json_validate_failed" in r.text: continue   # retry once more, the model produced broken JSON
+            break
+        log("elite llm:", last)
+    raise RuntimeError(last)
+
+def llm(system, user, max_tokens=24000, groq_out=3000):
+    """Brief as the system prompt (verbatim), task + transcript as the user turn. Gemini first (whole input), Groq fallback.
+    Raises TooBig when Gemini is unavailable and the input is too large for one Groq free-tier request; callers then split it."""
+    try: return _gemini(system, user, max_tokens)
+    except Exception as e: gerr = str(e)
+    try: return _groq(system, user, groq_out)
+    except TooBig: raise
+    except Exception as e: raise RuntimeError(f"no AI model answered (Gemini: {gerr[:120]}; Groq: {str(e)[:160]})")
 
 # ---------------------------------------------------------------- section 3: sentence units from word timestamps
 def sentences(words):
@@ -111,9 +173,43 @@ Return ONLY JSON: {"clips":[{"start_id":int,"end_id":int,"drop_ids":[int],"score
 TRANSCRIPT:
 """
 
+PART_NOTE = """NOTE: the AI model available right now cannot take the whole episode in one request (free-tier size limit), so the transcript arrives in consecutive parts.
+This is part {i} of {n} (sentence ids {a}-{b} of 0-{last}); every part is reviewed the same way and the clips from all parts are then compared and checked together. Select only from the lines in this part.
+
+"""
+SEL_OVERLAP = 12   # sentences shared by neighbouring parts, so a moment on a boundary is still seen whole in one part
+
+def _parts(sents, budget_chars):
+    parts, i = [], 0
+    while i < len(sents):
+        j, size = i, 0
+        while j < len(sents) and (size + len(_numbered([sents[j]])) + 1 <= budget_chars or j == i):
+            size += len(_numbered([sents[j]])) + 1; j += 1
+        parts.append(sents[i:j])
+        if j >= len(sents): break
+        i = max(i + 1, j - SEL_OVERLAP)
+    return parts
+
 def select(sents):
-    j, model = llm(BRIEF, SELECT_TASK + _numbered(sents))
-    return [c for c in j.get("clips", []) if isinstance(c, dict)], model
+    try:
+        j, model = llm(BRIEF, SELECT_TASK + _numbered(sents))
+        return [c for c in _as_obj(j, "clips").get("clips", []) if isinstance(c, dict)], model
+    except TooBig as e:
+        log("elite llm: whole transcript too large for Groq free tier, reading it in parts:", e)
+    out_tok = 3000
+    budget = int((GROQ_TPM - 300 - 50 - out_tok) * GROQ_CHARS_PER_TOKEN) - len(BRIEF) - len(SELECT_TASK) - len(PART_NOTE) - 120
+    parts = _parts(sents, budget)
+    clips, models = [], set()
+    for k, part in enumerate(parts, 1):
+        note = PART_NOTE.format(i=k, n=len(parts), a=part[0]["id"], b=part[-1]["id"], last=sents[-1]["id"])
+        try:
+            j, m = llm(BRIEF, SELECT_TASK.replace("TRANSCRIPT:\n", note + "TRANSCRIPT:\n") + _numbered(part), groq_out=out_tok)
+        except Exception as e:
+            log(f"elite llm: part {k}/{len(parts)} failed: {str(e)[:160]}"); continue
+        models.add(m)
+        clips += [c for c in _as_obj(j, "clips").get("clips", []) if isinstance(c, dict)]
+    if not models: raise RuntimeError("no AI model answered for any part of the transcript")
+    return clips, f"{'/'.join(sorted(models))} ({len(parts)} parts)"
 
 def fit(c, sents):
     """Section 3: start on a complete sentence that isn't a continuation; extend the end to finish the thought; never end on a question or dangling word."""
@@ -164,14 +260,23 @@ def _judge_item(k, cand, sents):
     body = " ".join(f"[removed: {s['text']}]" if s["id"] in cand["drop"] else s["text"] for s in sents[a:b + 1])
     return f"=== CLIP id={k} ===\nBEFORE (not heard): {before}\nCLIP: {body}\nAFTER (not heard): {after}"
 
-def judge(cands, sents):
-    if not cands: return {}, None
-    j, model = llm(BRIEF, JUDGE_TASK + "\n\n".join(_judge_item(k, c, sents) for k, c in enumerate(cands)), max_tokens=8000)
+def _judge_batch(items):
+    try:
+        j, model = llm(BRIEF, JUDGE_TASK + "\n\n".join(t for _, t in items), max_tokens=8000, groq_out=2500)
+    except TooBig:
+        if len(items) == 1: raise
+        h = len(items) // 2
+        a, ma = _judge_batch(items[:h]); b, mb = _judge_batch(items[h:])
+        return {**a, **b}, ma or mb
     out = {}
-    for r in j.get("results", []):
+    for r in _as_obj(j, "results").get("results", []):
         try: out[int(r["id"])] = r
         except Exception: continue
     return out, model
+
+def judge(cands, sents):
+    if not cands: return {}, None
+    return _judge_batch([(k, _judge_item(k, c, sents)) for k, c in enumerate(cands)])
 
 def judge_fails(r):
     if not r: return ["no review returned"]
@@ -382,7 +487,7 @@ def render(source, cand, sents, words, work, outdir, k):
         if ews and ews[-1]["end"] - ews[0]["start"] >= 1.5:
             zexpr, znote = zoom_expr(ews[0]["start"], ews[-1]["end"], dur)
             zoom = {"start": ews[0]["start"], "end": ews[-1]["end"], "text": sents[eid]["text"], "note": znote}
-    q = lambda x: str(x).replace("\\", "\\\\").replace(":", "\\:").replace("'", r"\'")
+    q = lambda x: (str(x).replace("\\", "/") if os.name == "nt" else str(x)).replace("\\", "\\\\").replace(":", "\\:").replace("'", r"\'")   # Windows: forward slashes in filter paths
     ar = sw / sh; notes = []
     if abs(ar - 16 / 9) < 0.01: base = f"scale={W}:{H_}:flags=bicubic,setsar=1"; fit_note = "full frame scaled to 1920x1080, nothing cropped"
     else:   # never crop the composition: letterbox/pillarbox inside 1920x1080
