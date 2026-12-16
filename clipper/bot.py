@@ -80,6 +80,7 @@ def run_job(j):
         else: src = download.fetch(re.search(r"https?://\S+", j["text"]).group(0), work)
         opts = pipeline.parse_options(re.sub(r"https?://\S+", "", j["text"]))
         def emit(kind, **kw):
+            print(time.strftime("%H:%M:%S"), kind, str(kw.get("text") or kw.get("title") or "")[:160], flush=True)   # stage timings in the Actions log
             if kind in ("status", "error"): tg.send_message(chat, kw["text"])
             elif kind == "clip":
                 r = tg.send_video(chat, kw["path"], f"CLIP {kw['n']} · {kw['title']} · 16:9 1920x1080 · {kw['duration']:.0f}s · source {kw['start']} - {kw['end']}", 1920, 1080)
