@@ -15,7 +15,8 @@ ZOOM = 0.06            # section 5C: subtle zoom only
 FONT_SIZE = 60
 YELLOW = r"{\c&H0000D7FF&}"
 WHITE = r"{\c&H00FFFFFF&}"
-SEL_MODELS = os.environ.get("ELITE_MODEL", "gemini-3.5-flash,gemini-flash-latest,gemini-3.5-flash-lite,gemini-flash-lite-latest").split(",")
+SEL_MODELS = os.environ.get("ELITE_MODEL", "gemini-3.5-flash,gemini-flash-latest").split(",")
+LITE_MODELS = os.environ.get("ELITE_LITE_MODEL", "gemini-3.5-flash-lite,gemini-flash-lite-latest").split(",")   # last resort: on a 2-h episode lite proposed 1 moment
 GROQ_MODELS = os.environ.get("GROQ_LLM_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(",")
 
 def log(*a): print(*a, file=sys.stderr, flush=True)
@@ -40,7 +41,7 @@ class TooBig(RuntimeError):
 
 GROQ_TPM = int(os.environ.get("GROQ_TPM", "8000"))       # free tier tokens per minute per model
 GROQ_CHARS_PER_TOKEN = 3.4                               # measured: Groq counted 22,091 tokens for 79,464 chars
-GEMINI_TIMEOUT_LONG = int(os.environ.get("GEMINI_TIMEOUT_LONG", "90"))    # whole-episode selection (measured 38 s on a 54-min episode)
+GEMINI_TIMEOUT_LONG = int(os.environ.get("GEMINI_TIMEOUT_LONG", "150"))    # whole-episode selection (measured 38 s on a 54-min episode)
 GEMINI_TIMEOUT_SHORT = int(os.environ.get("GEMINI_TIMEOUT_SHORT", "60"))  # review and smaller requests
 _GEMINI_DOWN_UNTIL = 0.0                                 # after every Gemini model fails, skip Gemini for a while (long-running bot)
 _GROQ_STATE = {}                                         # model -> (time, remaining tokens) from the last response headers
@@ -64,14 +65,14 @@ def _reset_s(v):
         mm = re.match(r"(?:(\d+)m)?([\d.]+)s", v or ""); return (int(mm.group(1) or 0) * 60 + float(mm.group(2))) if mm else None
     except Exception: return None
 
-def _gemini(system, user, max_tokens):
+def _gemini(system, user, max_tokens, models=None, mark_down=True):
     global _GEMINI_DOWN_UNTIL
     keys = [k for k in (os.environ.get("GEMINI_API_KEY"), os.environ.get("GEMINI_API_KEY_2")) if k]
     if not keys: raise RuntimeError("no Gemini key")
-    if time.time() < _GEMINI_DOWN_UNTIL: raise RuntimeError("Gemini failed a few minutes ago, skipping it")
+    if mark_down and time.time() < _GEMINI_DOWN_UNTIL: raise RuntimeError("Gemini failed a few minutes ago, skipping it")
     last = "?"
-    cap = GEMINI_TIMEOUT_LONG if len(user) > 30000 else GEMINI_TIMEOUT_SHORT
-    for gk, m in [(k, m) for m in SEL_MODELS for k in keys]:
+    cap = min(GEMINI_TIMEOUT_LONG, 45 + len(user) / 1500) if len(user) > 30000 else GEMINI_TIMEOUT_SHORT   # ~95 s for 1 h, ~140 s for 2 h of transcript
+    for gk, m in [(k, m) for m in (models or SEL_MODELS) for k in keys]:
         m = m.strip()
         for attempt in range(2):
             try:
@@ -89,7 +90,7 @@ def _gemini(system, user, max_tokens):
             if r.status_code in (500, 503) and attempt == 0: time.sleep(3); continue
             break
         log("elite llm:", last)
-    _GEMINI_DOWN_UNTIL = time.time() + 300
+    if mark_down: _GEMINI_DOWN_UNTIL = time.time() + 300
     raise RuntimeError(last)
 
 def _groq(system, user, max_out, models=None):
@@ -130,7 +131,9 @@ def llm(system, user, max_tokens=24000, groq_out=3000, groq_models=None):
     except Exception as e: gerr = str(e)
     try: return _groq(system, user, groq_out, groq_models)
     except TooBig: raise
-    except Exception as e: raise RuntimeError(f"no AI model answered (Gemini: {gerr[:120]}; Groq: {str(e)[:160]})")
+    except Exception as e: qerr = str(e)
+    try: return _gemini(system, user, max_tokens, LITE_MODELS, mark_down=False)
+    except Exception as e: raise RuntimeError(f"no AI model answered (Gemini: {gerr[:120]}; Groq: {qerr[:160]}; Gemini lite: {str(e)[:80]})")
 
 # ---------------------------------------------------------------- section 3: sentence units from word timestamps
 def sentences(words):
