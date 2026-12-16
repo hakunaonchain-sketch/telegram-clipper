@@ -1,0 +1,29 @@
+name: listener
+# Always-on Telegram listener (free on a public repo): long-polls the bot, answers at once, and starts one clipper run per link.
+# Each run lasts ~5h50m, then starts the next one itself; the schedule below only restarts it if that handover ever fails.
+# Only one listener runs at a time (concurrency group). Stop everything: disable this workflow (Actions tab, listener, "..." > Disable).
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: listener
+  cancel-in-progress: false
+permissions:
+  actions: write
+  contents: read
+jobs:
+  listen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      ALLOWED_USER_ID: ${{ secrets.ALLOWED_USER_ID }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q requests
+      - name: Listen
+        run: python -m clipper.bot listen 348

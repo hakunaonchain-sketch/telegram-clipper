@@ -1,48 +1,59 @@
 name: clipper
+# Started within seconds by the listener workflow (one run per link, the job arrives in the "job" input).
+# The old every-5-minutes Telegram check was removed: GitHub delayed it by 30 min to 2.5 h, and it would fight the listener for messages.
+# Rollback: put back  schedule: - cron: "*/5 * * * *"  and disable the listener workflow.
 on:
-  schedule:
-    - cron: "*/5 * * * *"   # checks Telegram every 5 min (GitHub may delay scheduled runs)
-  workflow_dispatch:         # "Run workflow" button = check Telegram right now
+  workflow_dispatch:
     inputs:
+      job:
+        description: "Job JSON from the listener (empty = check Telegram the old way)"
+        type: string
+        default: ""
       warm_install:
         description: "Also run the install steps (only to time them)"
         type: boolean
         default: false
 concurrency:
-  group: clipper
+  group: clipper-${{ github.run_id }}   # every link gets its own run; nothing queues behind another link
   cancel-in-progress: false
 jobs:
   clip:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 70
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       ALLOWED_USER_ID: ${{ secrets.ALLOWED_USER_ID }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
       YT_COOKIES: ${{ secrets.YT_COOKIES }}
+      JOB_JSON: ${{ inputs.job }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12", cache: pip }
-      - name: Check Telegram
+      - name: Get the job
         id: peek
-        run: pip install -q requests && python -m clipper.bot peek
+        run: |
+          pip install -q requests
+          if [ -n "$JOB_JSON" ]; then python -m clipper.bot from_input; else python -m clipper.bot peek; fi
       - name: Install tools
         if: steps.peek.outputs.has_jobs == 'true' || github.event.inputs.warm_install == 'true'
         run: |
-          # pip installs in the background while ffmpeg is fetched: a static ffmpeg build (about 3 s) instead of apt (about 30 s); apt stays as the fallback
+          # pip installs in the background while ffmpeg and deno are fetched (static builds, a few seconds); apt stays as the ffmpeg fallback
           pip install -q -r requirements.txt &
           PIP=$!
           mkdir -p "$HOME/ffbin"
+          ( curl -fsSL --retry 3 -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip && unzip -qo /tmp/deno.zip -d "$HOME/ffbin" ) || echo "deno unavailable (only matters for some YouTube links)"
           if curl -fsSL --retry 3 -o /tmp/ff.tar.xz https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz \
              && tar -xJf /tmp/ff.tar.xz -C /tmp --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' \
              && mv /tmp/ffmpeg-*/bin/ffmpeg /tmp/ffmpeg-*/bin/ffprobe "$HOME/ffbin/" \
              && "$HOME/ffbin/ffmpeg" -hide_banner -filters | grep -q " subtitles " && "$HOME/ffbin/ffmpeg" -hide_banner -encoders | grep -q libx264; then
-            echo "$HOME/ffbin" >> "$GITHUB_PATH"; echo "static ffmpeg ready"
+            echo "static ffmpeg ready"
           else
             echo "static ffmpeg unavailable, using apt"; sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
           fi
+          echo "$HOME/ffbin" >> "$GITHUB_PATH"
           wait $PIP
           "$HOME/ffbin/ffmpeg" -version 2>/dev/null | head -1 || ffmpeg -version | head -1
       - name: Make clips

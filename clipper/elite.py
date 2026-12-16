@@ -40,6 +40,8 @@ class TooBig(RuntimeError):
 
 GROQ_TPM = int(os.environ.get("GROQ_TPM", "8000"))       # free tier tokens per minute per model
 GROQ_CHARS_PER_TOKEN = 3.4                               # measured: Groq counted 22,091 tokens for 79,464 chars
+GEMINI_TIMEOUT_LONG = int(os.environ.get("GEMINI_TIMEOUT_LONG", "90"))    # whole-episode selection (measured 38 s on a 54-min episode)
+GEMINI_TIMEOUT_SHORT = int(os.environ.get("GEMINI_TIMEOUT_SHORT", "60"))  # review and smaller requests
 _GEMINI_DOWN_UNTIL = 0.0                                 # after every Gemini model fails, skip Gemini for a while (long-running bot)
 _GROQ_STATE = {}                                         # model -> (time, remaining tokens) from the last response headers
 
@@ -64,15 +66,16 @@ def _reset_s(v):
 
 def _gemini(system, user, max_tokens):
     global _GEMINI_DOWN_UNTIL
-    gk = os.environ.get("GEMINI_API_KEY")
-    if not gk: raise RuntimeError("no Gemini key")
+    keys = [k for k in (os.environ.get("GEMINI_API_KEY"), os.environ.get("GEMINI_API_KEY_2")) if k]
+    if not keys: raise RuntimeError("no Gemini key")
     if time.time() < _GEMINI_DOWN_UNTIL: raise RuntimeError("Gemini failed a few minutes ago, skipping it")
     last = "?"
-    for m in SEL_MODELS:
+    cap = GEMINI_TIMEOUT_LONG if len(user) > 30000 else GEMINI_TIMEOUT_SHORT
+    for gk, m in [(k, m) for m in SEL_MODELS for k in keys]:
         m = m.strip()
         for attempt in range(2):
             try:
-                r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", params={"key": gk}, timeout=(240 if len(user) > 30000 else 100),
+                r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", params={"key": gk}, timeout=(10, cap),
                                   json={"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
                                         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2, "maxOutputTokens": max_tokens}})
             except requests.Timeout:
@@ -83,19 +86,19 @@ def _gemini(system, user, max_tokens):
                 try: return _json_from(r.json()["candidates"][0]["content"]["parts"][0]["text"]), f"gemini:{m}"
                 except Exception as e: last = f"{m}: bad JSON {repr(e)[:80]}"; continue
             last = f"{m}: HTTP {r.status_code}"
-            if r.status_code in (429, 500, 503) and attempt == 0: time.sleep(8); continue
+            if r.status_code in (500, 503) and attempt == 0: time.sleep(3); continue
             break
         log("elite llm:", last)
-    _GEMINI_DOWN_UNTIL = time.time() + 600
+    _GEMINI_DOWN_UNTIL = time.time() + 300
     raise RuntimeError(last)
 
-def _groq(system, user, max_out):
+def _groq(system, user, max_out, models=None):
     qk = os.environ.get("GROQ_API_KEY")
     if not qk: raise RuntimeError("no Groq key")
     need = _groq_est(system, user, max_out)
     if need > GROQ_TPM - 300: raise TooBig(f"about {need} tokens, over the Groq free-tier {GROQ_TPM} per minute")
     last = "?"
-    for m in GROQ_MODELS:
+    for m in (models or GROQ_MODELS):
         m = m.strip()
         for attempt in range(4):
             _groq_wait(m, need)
@@ -120,12 +123,12 @@ def _groq(system, user, max_out):
         log("elite llm:", last)
     raise RuntimeError(last)
 
-def llm(system, user, max_tokens=24000, groq_out=3000):
+def llm(system, user, max_tokens=24000, groq_out=3000, groq_models=None):
     """Brief as the system prompt (verbatim), task + transcript as the user turn. Gemini first (whole input), Groq fallback.
     Raises TooBig when Gemini is unavailable and the input is too large for one Groq free-tier request; callers then split it."""
     try: return _gemini(system, user, max_tokens)
     except Exception as e: gerr = str(e)
-    try: return _groq(system, user, groq_out)
+    try: return _groq(system, user, groq_out, groq_models)
     except TooBig: raise
     except Exception as e: raise RuntimeError(f"no AI model answered (Gemini: {gerr[:120]}; Groq: {str(e)[:160]})")
 
@@ -200,14 +203,21 @@ def select(sents):
     budget = int((GROQ_TPM - 300 - 50 - out_tok) * GROQ_CHARS_PER_TOKEN) - len(BRIEF) - len(SELECT_TASK) - len(PART_NOTE) - 120
     parts = _parts(sents, budget)
     clips, models = [], set()
-    for k, part in enumerate(parts, 1):
+    pool = [m.strip() for m in GROQ_MODELS]
+    def one(kp):
+        k, part = kp
         note = PART_NOTE.format(i=k, n=len(parts), a=part[0]["id"], b=part[-1]["id"], last=sents[-1]["id"])
+        order = pool[(k - 1) % len(pool):] + pool[:(k - 1) % len(pool)]     # parts alternate models: each has its own per-minute token budget
         try:
-            j, m = llm(BRIEF, SELECT_TASK.replace("TRANSCRIPT:\n", note + "TRANSCRIPT:\n") + _numbered(part), groq_out=out_tok)
+            return llm(BRIEF, SELECT_TASK.replace("TRANSCRIPT:\n", note + "TRANSCRIPT:\n") + _numbered(part), groq_out=out_tok, groq_models=order)
         except Exception as e:
-            log(f"elite llm: part {k}/{len(parts)} failed: {str(e)[:160]}"); continue
-        models.add(m)
-        clips += [c for c in _as_obj(j, "clips").get("clips", []) if isinstance(c, dict)]
+            log(f"elite llm: part {k}/{len(parts)} failed: {str(e)[:160]}"); return None
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(pool)) as ex:
+        for res in ex.map(one, list(enumerate(parts, 1))):
+            if not res: continue
+            j, m = res; models.add(m)
+            clips += [c for c in _as_obj(j, "clips").get("clips", []) if isinstance(c, dict)]
     if not models: raise RuntimeError("no AI model answered for any part of the transcript")
     return clips, f"{'/'.join(sorted(models))} ({len(parts)} parts)"
 

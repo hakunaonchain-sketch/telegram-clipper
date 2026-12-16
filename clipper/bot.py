@@ -2,6 +2,8 @@
   python -m clipper.bot peek     -> read new Telegram messages, answer strangers/help, write jobs.json, set has_jobs output
   python -m clipper.bot process  -> run every job in jobs.json and send results back
   python -m clipper.bot fail     -> tell chats in jobs.json that the run crashed
+  python -m clipper.bot listen N -> GitHub listener: long-polls Telegram for N minutes and starts a clipper run per link (workflow_dispatch)
+  python -m clipper.bot from_input -> clipper run started by the listener: the job comes in the JOB_JSON input, no Telegram polling
   python -m clipper.bot serve    -> always-on mode for a home PC: long-polls Telegram and starts each link at once
                                     (switch the GitHub Actions schedule off first, or both will grab the same messages)"""
 import json, os, re, sys, tempfile, time, traceback
@@ -139,9 +141,61 @@ def serve():
             t = time.time(); run_job(j)
             print(time.strftime("%H:%M:%S"), f"job finished in {time.time() - t:.0f}s", flush=True)
 
+def _gh_dispatch(workflow, inputs=None):
+    import requests
+    repo, tok = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"]
+    r = requests.post(f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches", timeout=30,
+                      headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"},
+                      json={"ref": os.environ.get("GITHUB_REF_NAME", "main"), **({"inputs": inputs} if inputs else {})})
+    if r.status_code >= 300: raise RuntimeError(f"GitHub dispatch HTTP {r.status_code}: {r.text[:200]}")
+
+def listen(minutes="350"):
+    """Runs inside a GitHub Actions job for up to ~6 hours: long-polls Telegram (a link is seen within a second), replies at once,
+    and starts a separate clipper run for each link through workflow_dispatch, so links never wait for the delayed cron. Hands over to a fresh listener at the end."""
+    end = time.time() + float(minutes) * 60
+    offset = None
+    print(time.strftime("%H:%M:%S"), f"listening for {minutes} min", flush=True)
+    while time.time() < end:
+        try:
+            res = tg.api("getUpdates", timeout=min(50, max(1, int(end - time.time()))), allowed_updates=["message"], **({"offset": offset} if offset else {}))
+        except Exception as e:
+            print("getUpdates error:", repr(e)[:150], flush=True); time.sleep(5); continue
+        if not res.get("ok"):
+            print("getUpdates:", res.get("description"), flush=True); time.sleep(5); continue
+        ups = res["result"]
+        if not ups: continue
+        offset = max(u["update_id"] for u in ups) + 1
+        jobs = jobs_from(ups)
+        try: tg.api("getUpdates", timeout=0, offset=offset, allowed_updates=["message"])   # confirm first: at-most-once
+        except Exception: pass
+        for j in jobs:
+            try:
+                _gh_dispatch("clipper.yml", {"job": json.dumps(j)})
+                tg.send_message(j["chat_id"], "Got it, working on it now. A fresh server is starting (about 30 seconds), then I'll message you at each step.")
+                print(time.strftime("%H:%M:%S"), "dispatched:", (j.get("text") or "video file")[:100], flush=True)
+            except Exception as e:
+                print("dispatch failed:", repr(e)[:200], flush=True)
+                tg.send_message(j["chat_id"], f"Got your link, but I couldn't start the clipping server: {str(e)[:300]}. Please send it again in a minute.")
+    try: _gh_dispatch("listener.yml"); print("handed over to a new listener", flush=True)
+    except Exception as e: print("handover dispatch failed (the 30-min schedule will restart me):", repr(e)[:150], flush=True)
+
+def from_input():
+    """Clipper run started by the listener (or by hand with a job): take the job from JOB_JSON instead of polling Telegram."""
+    allowed = os.environ.get("ALLOWED_USER_ID", "").strip()
+    try: j = json.loads(os.environ.get("JOB_JSON") or "{}")
+    except Exception: j = {}
+    if str(j.get("chat_id")) == "owner": j["chat_id"] = int(allowed) if allowed.isdigit() else allowed
+    ok = bool(allowed) and str(j.get("chat_id")) == allowed and (j.get("file_id") or re.search(r"https?://", j.get("text") or ""))
+    if not ok:
+        print("job input rejected (missing, or not from ALLOWED_USER_ID)"); JOBS.write_text("[]"); set_output("has_jobs", "false"); return
+    j = {"chat_id": j["chat_id"], "text": j.get("text") or "", "file_id": j.get("file_id")}
+    JOBS.write_text(json.dumps([j]))
+    tg.send_message(j["chat_id"], "Server is up. Downloading the video now…")
+    set_output("has_jobs", "true")
+
 def fail():
     jobs = json.loads(JOBS.read_text()) if JOBS.exists() else []
     for j in jobs: tg.send_message(j["chat_id"], "The run crashed before finishing. Please send it again. If it keeps failing, check the Actions tab in the repo.")
 
 if __name__ == "__main__":
-    {"peek": peek, "process": process, "fail": fail, "serve": serve}[sys.argv[1]]()
+    {"peek": peek, "process": process, "fail": fail, "serve": serve, "listen": listen, "from_input": from_input}[sys.argv[1]](*sys.argv[2:])

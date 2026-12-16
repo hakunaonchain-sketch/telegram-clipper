@@ -1,5 +1,5 @@
 requests
-yt-dlp
+yt-dlp[default]
 gdown==6.5.2
 opencv-python-headless
 numpy
