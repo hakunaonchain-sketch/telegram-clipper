@@ -1,8 +1,10 @@
 """Entry points used by the GitHub Actions workflow.
   python -m clipper.bot peek     -> read new Telegram messages, answer strangers/help, write jobs.json, set has_jobs output
   python -m clipper.bot process  -> run every job in jobs.json and send results back
-  python -m clipper.bot fail     -> tell chats in jobs.json that the run crashed"""
-import json, os, re, sys, tempfile, traceback
+  python -m clipper.bot fail     -> tell chats in jobs.json that the run crashed
+  python -m clipper.bot serve    -> always-on mode for a home PC: long-polls Telegram and starts each link at once
+                                    (switch the GitHub Actions schedule off first, or both will grab the same messages)"""
+import json, os, re, sys, tempfile, time, traceback
 from pathlib import Path
 from . import tg
 
@@ -30,18 +32,15 @@ def set_output(k, v):
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as f: f.write(f"{k}={v}\n")
 
-def peek():
-    allowed = os.environ.get("ALLOWED_USER_ID", "").strip()
-    res = tg.get_updates()
-    if not res.get("ok"):
-        print("getUpdates:", res.get("description")); set_output("has_jobs", "false"); return
-    ups = res["result"]; jobs = []
+def jobs_from(ups):
+    """Telegram updates -> jobs. Strangers, /start, /help and bad messages are answered here."""
+    allowed = os.environ.get("ALLOWED_USER_ID", "").strip(); jobs = []
     for u in ups:
         m = u.get("message") or {}
         uid, chat = str((m.get("from") or {}).get("id", "")), (m.get("chat") or {}).get("id")
         if not chat: continue
         if not allowed or uid != allowed:
-            tg.send_message(chat, f"This bot is private. Your Telegram ID is {uid}.\nOwner: add {uid} as the GitHub secret ALLOWED_USER_ID (see SETUP.md step 6), then message me again.")
+            tg.send_message(chat, f"This bot is private. Your Telegram ID is {uid}.\nOwner: add {uid} as ALLOWED_USER_ID (the GitHub secret, or the .env file if I run on your PC), then message me again.")
             continue
         text = (m.get("text") or m.get("caption") or "").strip()
         vid = m.get("video") or (m.get("document") if str((m.get("document") or {}).get("mime_type", "")).startswith("video") else None)
@@ -52,6 +51,14 @@ def peek():
         if not vid and not re.search(r"https?://", text):
             tg.send_message(chat, "Send a video link or a video file.\n\n" + HELP); continue
         jobs.append({"chat_id": chat, "text": text, "file_id": vid["file_id"] if vid else None})
+    return jobs
+
+def peek():
+    allowed = os.environ.get("ALLOWED_USER_ID", "").strip()
+    res = tg.get_updates()
+    if not res.get("ok"):
+        print("getUpdates:", res.get("description")); set_output("has_jobs", "false"); return
+    ups = res["result"]; jobs = jobs_from(ups)
     if ups:  # confirm: at-most-once, so a crash never loops
         tg.get_updates(offset=max(u["update_id"] for u in ups) + 1)
     JOBS.write_text(json.dumps(jobs))
@@ -59,35 +66,82 @@ def peek():
     set_output("has_jobs", "true" if jobs else "false")
 
 def process():
-    from . import pipeline, download
     jobs = json.loads(JOBS.read_text()) if JOBS.exists() else []
-    for j in jobs:
-        chat = j["chat_id"]
+    for j in jobs: run_job(j)
+
+def run_job(j):
+    from . import pipeline, download
+    chat = j["chat_id"]
+    try:
+        work = Path(tempfile.mkdtemp(prefix="clip-"))
+        if j["file_id"]: src = tg.download_file(j["file_id"], work / "source.mp4")
+        else: src = download.fetch(re.search(r"https?://\S+", j["text"]).group(0), work)
+        opts = pipeline.parse_options(re.sub(r"https?://\S+", "", j["text"]))
+        def emit(kind, **kw):
+            if kind in ("status", "error"): tg.send_message(chat, kw["text"])
+            elif kind == "clip":
+                r = tg.send_video(chat, kw["path"], f"CLIP {kw['n']} · {kw['title']} · 16:9 1920x1080 · {kw['duration']:.0f}s · source {kw['start']} - {kw['end']}", 1920, 1080)
+                if not r.get("ok"): tg.send_message(chat, f"Clip {kw['n']} rendered but Telegram refused the upload: {r.get('description')}")
+                tg.send_message(chat, kw["card"])
+                tg.send_message(chat, kw["qc"])
+            elif kind == "rejected":
+                items = kw.get("items") or []
+                if kw.get("none"): tg.send_message(chat, "No clip met the brief's standard in this video, so I'm sending none rather than weak clips." + ("\n\nWhat I checked and rejected:\n- " + "\n- ".join(f"{l}: {r}" for l, r in items[:10]) if items else ""))
+                elif items: tg.send_message(chat, "Rejected (not sent), with the check each one failed:\n- " + "\n- ".join(f"{l}: {r}" for l, r in items[:10]))
+        res = pipeline.run(src, opts, work / "out", emit)
+        if res: tg.send_message(chat, f"Done. {len(res)} clip(s), each 16:9 1920x1080 with its clip card and QC result. Every timestamp, quote, opening and ending is taken from the transcript.")
+    except Exception as e:
+        traceback.print_exc()
+        tg.send_message(chat, f"Failed: {str(e)[-500:]}")
+
+def load_env(path=Path(__file__).resolve().parent.parent / ".env"):
+    """Home-PC mode: read KEY=value lines from .env (values already set in the environment win)."""
+    if not path.exists(): return
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line: continue
+        k, v = line.split("=", 1); k, v = k.strip(), v.strip().strip('"').strip("'")
+        if k and v and not os.environ.get(k): os.environ[k] = v
+
+def serve():
+    """Always-on mode (home PC). Long-polls Telegram, so a link is picked up within a second or two instead of waiting for GitHub's schedule.
+    Messages are confirmed before work starts (at-most-once, like the Actions mode), so a crash never repeats a job forever."""
+    load_env()
+    import socket
+    global _LOCK
+    _LOCK = socket.socket(socket.AF_INET, socket.SOCK_STREAM)   # one copy per PC: a second window would fight the first for messages
+    try: _LOCK.bind(("127.0.0.1", int(os.environ.get("CLIPCUT_LOCK_PORT", "47321"))))
+    except OSError: print("ClipCut is already running in another window, so this one is closing.", flush=True); sys.exit(3)
+    if not os.environ.get("TELEGRAM_BOT_TOKEN"): sys.exit("TELEGRAM_BOT_TOKEN is missing. Run setup.bat again, or open the .env file and paste it.")
+    if not os.environ.get("ALLOWED_USER_ID"): print("Note: ALLOWED_USER_ID is empty, so the bot will reply with your Telegram ID and do nothing else until you add it to .env.", flush=True)
+    offset, warned = None, False
+    print(time.strftime("%H:%M:%S"), "ClipCut is running. Send a link to the bot in Telegram. Leave this window open.", flush=True)
+    while True:
         try:
-            work = Path(tempfile.mkdtemp(prefix="clip-"))
-            if j["file_id"]: src = tg.download_file(j["file_id"], work / "source.mp4")
-            else: src = download.fetch(re.search(r"https?://\S+", j["text"]).group(0), work)
-            opts = pipeline.parse_options(re.sub(r"https?://\S+", "", j["text"]))
-            def emit(kind, **kw):
-                if kind in ("status", "error"): tg.send_message(chat, kw["text"])
-                elif kind == "clip":
-                    r = tg.send_video(chat, kw["path"], f"CLIP {kw['n']} · {kw['title']} · 16:9 1920x1080 · {kw['duration']:.0f}s · source {kw['start']} - {kw['end']}", 1920, 1080)
-                    if not r.get("ok"): tg.send_message(chat, f"Clip {kw['n']} rendered but Telegram refused the upload: {r.get('description')}")
-                    tg.send_message(chat, kw["card"])
-                    tg.send_message(chat, kw["qc"])
-                elif kind == "rejected":
-                    items = kw.get("items") or []
-                    if kw.get("none"): tg.send_message(chat, "No clip met the brief's standard in this video, so I'm sending none rather than weak clips." + ("\n\nWhat I checked and rejected:\n- " + "\n- ".join(f"{l}: {r}" for l, r in items[:10]) if items else ""))
-                    elif items: tg.send_message(chat, "Rejected (not sent), with the check each one failed:\n- " + "\n- ".join(f"{l}: {r}" for l, r in items[:10]))
-            res = pipeline.run(src, opts, work / "out", emit)
-            if res: tg.send_message(chat, f"Done. {len(res)} clip(s), each 16:9 1920x1080 with its clip card and QC result. Every timestamp, quote, opening and ending is taken from the transcript.")
+            res = tg.api("getUpdates", timeout=50, allowed_updates=["message"], **({"offset": offset} if offset else {}))
         except Exception as e:
-            traceback.print_exc()
-            tg.send_message(chat, f"Failed: {str(e)[-500:]}")
+            print(time.strftime("%H:%M:%S"), "Telegram not reachable (internet down?), retrying:", repr(e)[:120], flush=True); time.sleep(10); continue
+        if not res.get("ok"):
+            d = str(res.get("description"))
+            if "Conflict" in d and not warned:
+                print("Telegram says another copy is reading this bot's messages (the GitHub Actions schedule, or this bot opened twice). Turn the other one off.", flush=True); warned = True
+            else: print(time.strftime("%H:%M:%S"), "getUpdates:", d, flush=True)
+            time.sleep(10); continue
+        ups = res["result"]
+        if not ups: continue
+        offset = max(u["update_id"] for u in ups) + 1
+        jobs = jobs_from(ups)
+        try: tg.api("getUpdates", timeout=0, offset=offset, allowed_updates=["message"])   # confirm before working
+        except Exception: pass
+        for j in jobs:
+            print(time.strftime("%H:%M:%S"), "job:", (j.get("text") or "video file")[:120], flush=True)
+            tg.send_message(j["chat_id"], "Got it. Starting now. I'll message you at each step.")
+            t = time.time(); run_job(j)
+            print(time.strftime("%H:%M:%S"), f"job finished in {time.time() - t:.0f}s", flush=True)
 
 def fail():
     jobs = json.loads(JOBS.read_text()) if JOBS.exists() else []
     for j in jobs: tg.send_message(j["chat_id"], "The run crashed before finishing. Please send it again. If it keeps failing, check the Actions tab in the repo.")
 
 if __name__ == "__main__":
-    {"peek": peek, "process": process, "fail": fail}[sys.argv[1]]()
+    {"peek": peek, "process": process, "fail": fail, "serve": serve}[sys.argv[1]]()

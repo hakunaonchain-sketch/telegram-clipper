@@ -74,3 +74,6 @@ Add `raw` (or `nocap`) to the message, e.g. `https://youtu.be/... raw clips=3`. 
 
 ## Platform-smart output (X raw + TikTok/Shorts captioned)
 Default now: **FOR X** = 16:9 raw (untouched source window on its own cut: no captions, badge, overlay or pause cuts) + storytelling X caption (1-2 sentence story hook naming the speaker, then 2-4 exact quotes with speaker labels), and **FOR TIKTOK / SHORTS** = 9:16 captioned, pauses shortened, with TikTok/Shorts text + hashtags. Moments are picked finance-story-first (crashes, wealth won/lost, candid founder/investor confessions, full arc). `story` = X-only raw 16:9 clip of 60-150 s. `raw` mode is unchanged. Test: `python scripts/test_platform.py`.
+
+## Running on your own Windows PC
+See [README-WINDOWS.md](README-WINDOWS.md): double-click `setup.bat`, then the bot runs as an always-on long-polling process (`python -m clipper.bot serve`) that starts at login. Turn the GitHub Actions schedule off once it works, so only one copy reads the bot's messages.

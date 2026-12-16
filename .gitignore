@@ -7,3 +7,5 @@ fonts/*.ttf
 .env
 *.key
 jobs.json
+tools/
+clipcut.log
