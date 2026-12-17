@@ -30,6 +30,26 @@ def send_transcript(chat, kw):
     r = tg.send_document(chat, f, head)
     if not r.get("ok"): tg.send_message(chat, text)   # upload refused: fall back to plain messages (split at 4000)
 
+def _send_long(chat, text):
+    """Send text as one message, or split into <=4000-char pieces at paragraph breaks."""
+    while len(text) > 4000:
+        cut = text.rfind("\n\n", 0, 4000); cut = cut if cut > 1000 else 4000
+        tg.send_message(chat, text[:cut]); text = text[cut:].lstrip()
+    tg.send_message(chat, text)
+
+def send_x_pack(chat, kw):
+    """@katsuxbt X pack for this clip: the RAW 16:9 clip for X, then its X caption, then the separate credit self-reply, all labelled with the clip number."""
+    n = kw["n"]
+    if not kw.get("x_caption") and not kw.get("x_raw_path"):
+        tg.send_message(chat, f"Clip {n}: I couldn't make the raw X clip and X caption this time" + (f" ({kw['x_error']})" if kw.get("x_error") else "") + ". The edited clip, card and QC above are unaffected."); return
+    if kw.get("x_raw_path"):
+        r = tg.send_video(chat, kw["x_raw_path"], f"CLIP {n} · RAW 16:9 FOR X · {kw.get('x_raw_duration', 0):.0f}s · no subtitles, no overlays, unedited (post this one on X)", 1920, 1080)
+        if not r.get("ok"): tg.send_message(chat, f"Clip {n}: the raw X clip rendered but Telegram refused the upload: {r.get('description')}")
+    if kw.get("x_caption"):
+        _send_long(chat, f"CLIP {n} · X CAPTION (main post, paste with the RAW clip):\n\n" + kw["x_caption"])
+        _send_long(chat, f"CLIP {n} · X FIRST SELF-REPLY (credit, post under the main post):\n\n" + kw["x_credit"])
+        if kw.get("x_warnings"): tg.send_message(chat, f"Clip {n} X caption notes:\n- " + "\n- ".join(kw["x_warnings"]))
+
 def set_output(k, v):
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as f: f.write(f"{k}={v}\n")
@@ -87,12 +107,13 @@ def run_job(j):
                 if not r.get("ok"): tg.send_message(chat, f"Clip {kw['n']} rendered but Telegram refused the upload: {r.get('description')}")
                 tg.send_message(chat, kw["card"])
                 tg.send_message(chat, kw["qc"])
+                send_x_pack(chat, kw)
             elif kind == "rejected":
                 items = kw.get("items") or []
                 if kw.get("none"): tg.send_message(chat, "No clip met the brief's standard in this video, so I'm sending none rather than weak clips." + ("\n\nWhat I checked and rejected:\n- " + "\n- ".join(f"{l}: {r}" for l, r in items[:10]) if items else ""))
                 elif items: tg.send_message(chat, "Rejected (not sent), with the check each one failed:\n- " + "\n- ".join(f"{l}: {r}" for l, r in items[:10]))
         res = pipeline.run(src, opts, work / "out", emit)
-        if res: tg.send_message(chat, f"Done. {len(res)} clip(s), each 16:9 1920x1080 with its clip card and QC result. Every timestamp, quote, opening and ending is taken from the transcript.")
+        if res: tg.send_message(chat, f"Done. {len(res)} clip(s), each 16:9 1920x1080 with its clip card and QC result. Every timestamp, quote, opening and ending is taken from the transcript. Each clip also came with its RAW 16:9 X clip, its X caption and its X credit self-reply.")
     except Exception as e:
         traceback.print_exc()
         tg.send_message(chat, f"Failed: {str(e)[-500:]}")

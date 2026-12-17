@@ -15,6 +15,8 @@ def parse_options(text):
     o = {"from": None, "to": None, "vertical_asked": bool(re.search(r"\b(9\s*:\s*16|1\s*:\s*1|vertical|tiktok|shorts|reels|square)\b", text, re.I))}
     for k in ("from", "to"):
         if m := re.search(rf"\b{k}\s*[=:]\s*([\d:.]+)", text, re.I): o[k] = parse_time(m.group(1))
+    for k in ("speaker", "show"):   # optional, for the X hook and credit self-reply: speaker="Jane Doe" show=@showhandle
+        if m := re.search(rf"\b{k}\s*=\s*(\"[^\"]+\"|'[^']+'|\S+)", text, re.I): o[k] = m.group(1).strip("\"'")
     return o
 
 def _load(source, opts, outdir, emit):
@@ -22,6 +24,8 @@ def _load(source, opts, outdir, emit):
     outdir = Path(outdir); outdir.mkdir(parents=True, exist_ok=True)
     work = outdir / "work"; work.mkdir(exist_ok=True)
     offset = 0.0
+    from . import xstory
+    opts["meta"] = xstory.load_meta(source)          # before any from/to cut renames the source
     if opts["from"] is not None or opts["to"] is not None:
         a, b = opts["from"] or 0.0, opts["to"]
         cut = work / "section.mp4"

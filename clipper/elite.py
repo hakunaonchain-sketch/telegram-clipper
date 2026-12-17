@@ -3,11 +3,12 @@ Every rule is also enforced in code here (see the section tags in the comments).
 import json, os, re, sys, time, shutil
 from pathlib import Path
 import requests
-from . import render as R, trim as TR, hooks as H, transcript as TS
+from . import render as R, trim as TR, hooks as H, transcript as TS, xstory as X   # X = @katsuxbt X strategy layer (Dec 17)
 
 BRIEF = (Path(__file__).parent / "brief_verbatim.md").read_text()
 MIN_S, MAX_S = 20.0, 180.0                                     # section 4
 TIERS = [(20.0, 30.0, "one powerful, concise statement"), (30.0, 60.0, "strong standalone insight"), (60.0, 90.0, "detailed explanation or compelling argument"), (90.0, 180.0, "exceptional storytelling or educational content")]
+META = {}              # video title/description (yt-dlp info json), set per run; used for story ranking and X credits
 MAX_CLIPS = 8          # runtime ceiling only; section 2: no fixed count, 0-2 clips is a normal answer
 LUFS = -14.0           # section 5E: consistent levels
 W, H_ = 1920, 1080     # section 1
@@ -202,7 +203,12 @@ Refer to sentences by id only. Clips must not overlap and must run 20-180 second
 drop_ids (optional): ids strictly inside the clip that are unnecessary introductions, repetitive statements or irrelevant exchanges whose removal changes NO meaning (max 4, never the first or last sentence; empty when unsure). Never rearrange.
 Scores 1-10, honestly: opening, context, one_idea, flow, payoff, standalone, substance. Return only clips scoring 7+ on all of them.
 Use only facts, names and numbers that appear in the lines: title (under 70 chars), why (psychological and content value, 1-2 sentences), thumbnail (2-6 words), caption (platform-appropriate, 1-3 sentences, no emoji, max 2 hashtags, never beyond what is said), highlights (3-8 exact words/short phrases from the clip worth highlighting), emphasis_id (the one sentence id where a subtle zoom-in improves emphasis, or null).
-Return ONLY JSON: {"clips":[{"start_id":int,"end_id":int,"drop_ids":[int],"scores":{"opening":int,"context":int,"one_idea":int,"flow":int,"payoff":int,"standalone":int,"substance":int},"title":"","why":"","thumbnail":"","caption":"","highlights":[""],"emphasis_id":null}]}
+Return ONLY JSON: {"clips":[{"start_id":int,"end_id":int,"drop_ids":[int],"scores":{"opening":int,"context":int,"one_idea":int,"flow":int,"payoff":int,"standalone":int,"substance":int},"title":"","why":"","thumbnail":"","caption":"","highlights":[""],"emphasis_id":null,"speaker":"","x_hook":"","x_quotes":[""]}]}
+
+
+X STRATEGY (added Dec 17 2026, from @katsuxbt; applies on top of the brief, never against it):
+Prefer self-contained STORIES told by a recognisable/famous speaker that carry concrete dollar figures, money stakes, a business deal, conflict, a regret, or a candid confession. Rank these above generic tips, advice lists or praise of the speaker. Keep clips tight and punchy: about 25-60 seconds when the story completes naturally in that window; go longer only when the story needs it to finish, and never cut mid-sentence or before the payoff.
+For each clip also return: speaker = the full name of the person telling the story ONLY if it is said in the transcript or is obvious from the episode; never invent it (leave "" if unsure); x_hook = one punchy news-style sentence of about 130-180 characters, "<Speaker> says/reveals <surprising dollar figure, money stake, or conflict>", using only facts and numbers actually said in the clip, no hashtags, no emoji; x_quotes = 3-6 exact quotes copied WORD FOR WORD from the clip's own sentences, in clip order, never paraphrased.
 
 TRANSCRIPT:
 """
@@ -347,7 +353,8 @@ def choose(sents, words, emit=None):
         d = est_duration(f, sents, words)
         if d < MIN_S - 2 or sents[f["b"]]["end"] - sents[f["a"]]["start"] > MAX_S + 15: rejected.append((label, f"section 4: length {d:.0f}s outside 20-180 s")); continue
         f.update(label=label, avg=avg); cands.append(f)
-    cands.sort(key=lambda f: -f["avg"]); keep = []
+    meta_text = " ".join(str(v) for v in (META or {}).values())
+    cands.sort(key=lambda f: X.rank_key(f, sents, meta_text)); keep = []   # @katsuxbt: story-first (money/deal/conflict stories, tight 25-60 s), then the brief's own scores
     for f in cands:
         if all(_apart(f, g, sents) for g in keep): keep.append(f)
         else: rejected.append((f["label"], "overlaps a stronger moment"))
@@ -372,7 +379,7 @@ def choose(sents, words, emit=None):
             r = v2.get(k); g["verdict"] = r; fails = judge_fails(r)
             if not fails and all(_apart(g, h, sents) for h in final): final.append(g)
             else: rejected.append((g["label"], "section 6/8 review failed after adjusting the cut: " + ", ".join(fails or ["overlap"])))
-    final.sort(key=lambda f: -f["avg"]); final = final[:MAX_CLIPS]
+    final.sort(key=lambda f: X.rank_key(f, sents, meta_text)); final = final[:MAX_CLIPS]
     final.sort(key=lambda f: sents[f["a"]]["start"])
     return final, rejected, f"{m1} (selection) + {m2} (review)"
 
@@ -638,6 +645,8 @@ def run(source, opts, outdir, emit, load):
     ok, msg = source_check(source)
     if not ok: emit("error", text=msg); return []
     work, source, offset, words, _ = load(source, opts, outdir, emit)
+    global META
+    META = dict(opts.get("meta") or {})
     sents = sentences(words)
     sw, sh, _ = R.probe(source)
     if sh < 1080: emit("status", text=f"Honest note: the source is {sw}x{sh}, below 1080p. Clips are delivered at 1920x1080 but upscaled, so they won't be as sharp as a native 1080p source.")
@@ -662,6 +671,16 @@ def run(source, opts, outdir, emit, load):
             (outdir / f"clip{n}-transcript.txt").write_text(transcript + "\n")
             res = {"elite": True, "n": n, "path": str(final_path), "card": text_card, "qc": qc_txt, "checks": checks, "duration": dur, "width": W, "height": H_,
                    "start": ts(info["plan"]["t0"] + offset), "end": ts(info["plan"]["t1"] + offset), "transcript": transcript, **meta}
+            # @katsuxbt X strategy: raw unedited 16:9 X clip + quote-led X caption + separate credit self-reply, paired with this clip
+            try:
+                raw_path, raw_dur = X.render_raw_x(source, info["plan"], words, work, outdir / f"clip{n}-X-raw-16x9.mp4", info.get("crop"))
+                raw_words = X.raw_window_words(words, info["plan"])
+                xb = X.build_x(cand["src"], raw_words, META, opts)
+                res.update(x_raw_path=str(raw_path), x_raw_duration=raw_dur, x_caption=xb["caption"], x_credit=xb["credit"], x_warnings=xb["warnings"],
+                           story_score=cand.get("story_score"), story_notes=cand.get("story_notes"))
+                (outdir / f"clip{n}-X-caption.txt").write_text(xb["caption"] + "\n\n----- first self-reply -----\n" + xb["credit"] + "\n")
+            except Exception as e:
+                log(f"clip {n}: X raw clip/caption failed: {repr(e)[:200]}"); res["x_error"] = f"{type(e).__name__}: {str(e)[:120]}"
             results.append(res); emit("clip", **res)
         except Exception as e:
             log(f"candidate {k} failed: {repr(e)[:300]}")
