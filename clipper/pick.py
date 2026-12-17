@@ -5,9 +5,9 @@ import requests
 from . import hooks as H, trim as TR
 
 MAX_S, MIN_S = 58.0, 12.0
-STORY_MAX_S = 154.0   # `story` option: long raw 16:9 story clips for X (60-150 s of speech), not limited to the 58 s short-form cap
+STORY_MAX_S = 58.0    # under-1-minute rule (Dec 17 2026): `story` is capped like every other clip (was 154 s for 60-150 s X stories)
 # len=short|medium|long: final clip length in seconds AFTER pause removal (default: unchanged, 12-58 s). Source length is always capped at 58 s.
-LENGTHS = {"short": (15.0, 30.0), "medium": (30.0, 45.0), "long": (45.0, 58.0), "story": (60.0, 150.0)}
+LENGTHS = {"short": (15.0, 30.0), "medium": (30.0, 45.0), "long": (45.0, 58.0), "story": (30.0, 58.0)}   # under-1-minute rule: story was (60, 150)
 
 def cap_for(length): return STORY_MAX_S if length == "story" else MAX_S
 GEMINI_MODELS = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite").split(",")
@@ -292,14 +292,14 @@ def pick(lines, n, speaker, words=None, length=None, hooks=True):
 # hooks.py (claim 25, stakes 20, revelation 15, contrarian 10, story/punchline 20, clean open 6, length 4); anything under Y_MIN_SCORE is skipped, never sent.
 # =============================================================================================================================================
 Y_LO, Y_HI, Y_CAP, Y_FLOOR = 45.0, 90.0, 110.0, 30.0   # default window 45-90 s; a story that needs it may run to ~110 s; a complete story under 45 s is only a second pass
-Y_LENGTHS = {"short": (25.0, 45.0), "medium": (45.0, 70.0), "long": (70.0, 110.0), "story": (60.0, 150.0)}   # len=... overrides; `story` = 60-150 s
+Y_LENGTHS = {"short": (25.0, 45.0), "medium": (40.0, 58.0), "long": (45.0, 58.0), "story": (30.0, 58.0)}   # under-1-minute rule (Dec 17 2026): nothing over 58 s   # len=... overrides; `story` = 60-150 s
 MIN_Y = H.Y_MIN_SCORE
 
 def y_window(length):
     """(lo, hi, cap) in seconds of source time. Nothing is cut out of an X clip, so source length == clip length."""
     if length in Y_LENGTHS:
-        lo, hi = Y_LENGTHS[length]; return lo, hi, (STORY_MAX_S if length == "story" else hi + 1.0)
-    return Y_LO, Y_CAP, Y_CAP
+        lo, hi = Y_LENGTHS[length]; return lo, hi, min(58.0, STORY_MAX_S if length == "story" else hi + 1.0)   # under-1-minute rule
+    return Y_LO, min(Y_HI, 58.0), 58.0   # under-1-minute rule
 
 Y_PROMPT = """You are an X (Twitter) clip editor picking moments from a podcast/interview/stream transcript, copying the method of the top podcast-clip account @Yonann.
 Each line is "[id] m:ss text". Return up to {n} candidate moments, best first. Score every moment on this rubric, then return only the ones that would score 60+ of 100:

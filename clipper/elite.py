@@ -6,7 +6,11 @@ import requests
 from . import render as R, trim as TR, hooks as H, transcript as TS, xstory as X   # X = @katsuxbt X strategy layer (Dec 17)
 
 BRIEF = (Path(__file__).parent / "brief_verbatim.md").read_text()
-MIN_S, MAX_S = 20.0, 180.0                                     # section 4
+MIN_S, MAX_S = 20.0, 180.0                                     # section 4 (brief tiers; the under-1-minute rule below overrides the top)
+# Under 1 minute (Hakuna, Dec 17 2026: every clip must fit X as well as TikTok/Shorts/Reels).
+HARD_MAX_S = 58.0      # planned length of the source window (t1 - t0): the RAW X clip is exactly this window, the edited clip is this minus pauses
+EXPORT_MAX_S = 59.0    # every exported .mp4 (edited 16:9 and raw X 16:9) must measure strictly under this, so always < 60.0 s
+WINDOW_PAD_S = 0.45    # edit_plan pads: up to 0.10 s before the first word + up to 0.25 s after the last word (+ margin)
 TIERS = [(20.0, 30.0, "one powerful, concise statement"), (30.0, 60.0, "strong standalone insight"), (60.0, 90.0, "detailed explanation or compelling argument"), (90.0, 180.0, "exceptional storytelling or educational content")]
 META = {}              # video title/description (yt-dlp info json), set per run; used for story ranking and X credits
 MAX_CLIPS = 8          # runtime ceiling only; section 2: no fixed count, 0-2 clips is a normal answer
@@ -200,6 +204,7 @@ def _bad_start(s):
 SELECT_TASK = """TASK (machine format; the brief above governs every decision):
 You have the ENTIRE transcript below, one sentence per line as "[id] m:ss text". Study all of it first, then select only the exceptional clips (no fixed number; an empty list is a valid answer).
 Refer to sentences by id only. Clips must not overlap and must run 20-180 seconds of source time in the brief's tiers.
+UNDER 1 MINUTE (Hakuna, Dec 17 2026; overrides the brief's longer tiers): every clip must be UNDER 60 seconds, so it fits X as well as TikTok/Shorts/Reels. Pick the start and end so the clip runs 20-57 seconds from its first word to its last word (never 58 s or more). If a great story runs longer, choose the self-contained part of it that completes within 57 seconds, or skip it. Never cut mid-sentence or before the payoff.
 drop_ids (optional): ids strictly inside the clip that are unnecessary introductions, repetitive statements or irrelevant exchanges whose removal changes NO meaning (max 4, never the first or last sentence; empty when unsure). Never rearrange.
 Scores 1-10, honestly: opening, context, one_idea, flow, payoff, standalone, substance. Return only clips scoring 7+ on all of them.
 Use only facts, names and numbers that appear in the lines: title (under 70 chars), why (psychological and content value, 1-2 sentences), thumbnail (2-6 words), caption (platform-appropriate, 1-3 sentences, no emoji, max 2 hashtags, never beyond what is said), highlights (3-8 exact words/short phrases from the clip worth highlighting), emphasis_id (the one sentence id where a subtle zoom-in improves emphasis, or null).
@@ -207,7 +212,7 @@ Return ONLY JSON: {"clips":[{"start_id":int,"end_id":int,"drop_ids":[int],"score
 
 
 X STRATEGY (added Dec 17 2026, from @katsuxbt; applies on top of the brief, never against it):
-Prefer self-contained STORIES told by a recognisable/famous speaker that carry concrete dollar figures, money stakes, a business deal, conflict, a regret, or a candid confession. Rank these above generic tips, advice lists or praise of the speaker. Keep clips tight and punchy: about 25-60 seconds when the story completes naturally in that window; go longer only when the story needs it to finish, and never cut mid-sentence or before the payoff.
+Prefer self-contained STORIES told by a recognisable/famous speaker that carry concrete dollar figures, money stakes, a business deal, conflict, a regret, or a candid confession. Rank these above generic tips, advice lists or praise of the speaker. Keep clips tight and punchy: about 25-57 seconds, and always under 60 seconds (the under-1-minute rule above). Never cut mid-sentence or before the payoff.
 For each clip also return: speaker = the full name of the person telling the story ONLY if it is said in the transcript or is obvious from the episode; never invent it (leave "" if unsure); x_hook = one punchy news-style sentence of about 130-180 characters, "<Speaker> says/reveals <surprising dollar figure, money stake, or conflict>", using only facts and numbers actually said in the clip, no hashtags, no emoji; x_quotes = 3-6 exact quotes copied WORD FOR WORD from the clip's own sentences, in clip order, never paraphrased.
 
 TRANSCRIPT:
@@ -282,6 +287,31 @@ def fit(c, sents):
     drop = sorted({int(d) for d in (c.get("drop_ids") or []) if str(d).lstrip("-").isdigit() and a < int(d) < b})[:4]
     return {"a": a, "b": b, "drop": drop, "extended": ext, "src": c}, None
 
+def window_est(cand, sents):
+    """Conservative estimate of the source window length t1 - t0 (what the RAW X clip will measure)."""
+    return sents[cand["b"]]["end"] - sents[cand["a"]]["start"] + WINDOW_PAD_S
+
+def _complete_end(sents, b):
+    last = sents[b]["text"].strip()
+    if last.endswith("?"): return False
+    if b + 1 < len(sents) and CONTINUES.match(sents[b + 1]["text"].strip()): return False
+    return bool(TERM.search(last)) and not DANGLING_END.search(last.rstrip(".!"))
+
+def clamp_under_minute(cand, sents, words):
+    """Under-1-minute rule: if the source window would exceed HARD_MAX_S, end the clip earlier, on the latest sentence boundary that still
+    completes a thought (never mid-sentence, never mid-word). -> (cand, None) or (None, reason). Clips already short enough are returned unchanged."""
+    if window_est(cand, sents) <= HARD_MAX_S: return cand, None
+    a, b0 = cand["a"], cand["b"]
+    for b in range(b0 - 1, a - 1, -1):
+        trial = dict(cand, b=b, drop=[d for d in cand.get("drop", []) if d < b])
+        if window_est(trial, sents) > HARD_MAX_S: continue
+        if not _complete_end(sents, b): continue
+        if est_duration(trial, sents, words) < MIN_S - 2 or sents[b]["end"] - sents[a]["start"] < MIN_S - 2:
+            break
+        trial["clamped_from"] = b0
+        return trial, None
+    return None, f"under-1-minute rule: {window_est(cand, sents):.0f}s source window, and no earlier sentence ends a complete thought within {HARD_MAX_S:.0f}s (kept >= {MIN_S:.0f}s)"
+
 def kept_sents(cand, sents): return [s for s in sents[cand["a"]:cand["b"] + 1] if s["id"] not in cand["drop"]]
 
 def est_duration(cand, sents, words):
@@ -352,6 +382,8 @@ def choose(sents, words, emit=None):
         if not f: rejected.append((label, "section 3: " + why)); continue
         d = est_duration(f, sents, words)
         if d < MIN_S - 2 or sents[f["b"]]["end"] - sents[f["a"]]["start"] > MAX_S + 15: rejected.append((label, f"section 4: length {d:.0f}s outside 20-180 s")); continue
+        f, why = clamp_under_minute(f, sents, words)          # under-1-minute rule, before the review so the review judges the clip as delivered
+        if not f: rejected.append((label, why)); continue
         f.update(label=label, avg=avg); cands.append(f)
     meta_text = " ".join(str(v) for v in (META or {}).values())
     cands.sort(key=lambda f: X.rank_key(f, sents, meta_text)); keep = []   # @katsuxbt: story-first (money/deal/conflict stories, tight 25-60 s), then the brief's own scores
@@ -371,7 +403,10 @@ def choose(sents, words, emit=None):
             except Exception: ss = es = 0
             if ss or es:
                 g, _ = fit({**f["src"], "start_id": f["a"] + ss, "end_id": f["b"] + es}, sents)
+                cwhy = None
+                if g: g, cwhy = clamp_under_minute(g, sents, words)   # a review fix may never push the clip to 1 minute or more
                 if g: g.update(label=f["label"], avg=f["avg"], fixed=f"start {ss:+d}, end {es:+d} sentence(s)"); retry.append(g); continue
+                if cwhy: rejected.append((f["label"], "section 6/8 review failed: " + ", ".join(fails) + "; " + cwhy)); continue
         rejected.append((f["label"], "section 6/8 review failed: " + ", ".join(fails) + f" ({(r or {}).get('reason', '')})"))
     if retry:
         v2, _ = judge(retry, sents)
@@ -517,6 +552,8 @@ def render(source, cand, sents, words, work, outdir, k):
     t0, t1 = plan["t0"], plan["t1"]; stem = f"cand{k}"
     try: crop = R.detect_content(source, t0, t1)
     except Exception as e: crop = None; log("bar detection failed:", str(e)[-120:])
+    if t1 - t0 >= EXPORT_MAX_S:   # under-1-minute rule: never render a window that could reach 1 minute
+        raise RuntimeError(f"under-1-minute rule: source window is {t1 - t0:.1f}s (limit {EXPORT_MAX_S:.0f}s)")
     applied = {}
     tmp, ln = R.prepare_cut(source, t0, t1, work, stem, cuts=plan["cuts"], voice=True, info=applied, crop=crop, fade=0.02, lufs=LUFS)
     if plan["cuts"] and not applied.get("cuts"): raise RuntimeError("the cut step failed, so the planned edit can't be applied exactly")
@@ -577,7 +614,7 @@ def qc(out, info, cand):
     w, h = int(v["width"]), int(v["height"]); sar = v.get("sample_aspect_ratio", "1:1")
     checks.append(("Entire video is 16:9 landscape", w * 9 == h * 16 and sar in ("1:1", "0:1", "N/A"), f"{w}x{h}, SAR {sar}"))
     checks.append(("Resolution is 1920 × 1080 where available", (w, h) == (W, H_), f"{w}x{h}" + (" (" + "; ".join(info["notes"]) + ")" if info["notes"] else "")))
-    checks.append(("Length 20-180 s (section 4)", MIN_S - 0.5 <= d <= MAX_S + 0.5, f"{d:.1f}s, {tier_for(d)}"))
+    checks.append((f"Length {MIN_S:.0f} s to under {EXPORT_MAX_S:.0f} s (section 4 + under-1-minute rule)", MIN_S - 0.5 <= d < EXPORT_MAX_S, f"{d:.1f}s, {tier_for(d)}"))
     r = cand.get("verdict") or {}
     for item, key in (("The clip makes sense without watching the full episode", "makes_sense_alone"), ("The opening is compelling", "opening_compelling"),
                       ("No important context is missing", "no_missing_context"), ("Ending delivers a complete thought", "ending_complete")):
@@ -620,6 +657,7 @@ def card(n, cand, sents, info, dur, offset, checks):
     ed.append(f"Zoom: subtle 1.00→{1 + ZOOM:.2f} eased push-in at {z['start']:.1f}s on \"{_clean(z['text'], 100)}\", {z['note']}." if z else "Zoom: none (it would not improve emphasis here).")
     ed.append(f"Visual: no transitions, animations or effects. Audio: voice clean-up (80 Hz high-pass, light denoise, presence EQ), normalised to {LUFS:g} LUFS, no music.")
     if cand.get("fixed"): ed.append(f"Cut points adjusted by the review: {cand['fixed']}.")
+    if cand.get("clamped_from") is not None: ed.append("Under-1-minute rule: the moment ran past 58 s, so the clip ends earlier, on the last sentence that completes the thought within 58 s.")
     hl = list(dict.fromkeys(info["subs"]["highlighted"]))
     sub = (f"Highlight: {', '.join(hl[:12]) if hl else 'none'} (yellow). Word-for-word, {info['subs']['events']} lines of 1-6 words, Poppins Bold {FONT_SIZE}px white with black outline, one line, centred, same position all clip: {info['band']}.")
     sw, sh = info["source_wh"]
@@ -671,7 +709,12 @@ def run(source, opts, outdir, emit, load):
             (outdir / f"clip{n}-transcript.txt").write_text(transcript + "\n")
             res = {"elite": True, "n": n, "path": str(final_path), "card": text_card, "qc": qc_txt, "checks": checks, "duration": dur, "width": W, "height": H_,
                    "start": ts(info["plan"]["t0"] + offset), "end": ts(info["plan"]["t1"] + offset), "transcript": transcript, **meta}
+            if dur >= EXPORT_MAX_S:   # final export check (edited 16:9)
+                rejected.append((cand["label"], f"under-1-minute rule: edited clip measured {dur:.2f}s"))
+                for fp in (final_path, outdir / f"clip{n}-card.txt", outdir / f"clip{n}-transcript.txt"): Path(fp).unlink(missing_ok=True)
+                continue
             # @katsuxbt X strategy: raw unedited 16:9 X clip + quote-led X caption + separate credit self-reply, paired with this clip
+            raw_too_long = None
             try:
                 raw_path, raw_dur = X.render_raw_x(source, info["plan"], words, work, outdir / f"clip{n}-X-raw-16x9.mp4", info.get("crop"))
                 raw_words = X.raw_window_words(words, info["plan"])
@@ -679,8 +722,15 @@ def run(source, opts, outdir, emit, load):
                 res.update(x_raw_path=str(raw_path), x_raw_duration=raw_dur, x_caption=xb["caption"], x_credit=xb["credit"], x_warnings=xb["warnings"],
                            story_score=cand.get("story_score"), story_notes=cand.get("story_notes"))
                 (outdir / f"clip{n}-X-caption.txt").write_text(xb["caption"] + "\n\n----- first self-reply -----\n" + xb["credit"] + "\n")
+                if raw_dur >= EXPORT_MAX_S: raw_too_long = raw_dur   # final export check (raw X 16:9)
             except Exception as e:
                 log(f"clip {n}: X raw clip/caption failed: {repr(e)[:200]}"); res["x_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+                if "under-1-minute" in str(e): raw_too_long = info["plan"]["t1"] - info["plan"]["t0"]
+            if raw_too_long is not None:   # never deliver a clip whose X version reaches 1 minute
+                rejected.append((cand["label"], f"under-1-minute rule: raw X clip measured {raw_too_long:.2f}s"))
+                for fp in (final_path, outdir / f"clip{n}-X-raw-16x9.mp4", outdir / f"clip{n}-card.txt", outdir / f"clip{n}-transcript.txt", outdir / f"clip{n}-X-caption.txt"):
+                    Path(fp).unlink(missing_ok=True)
+                continue
             results.append(res); emit("clip", **res)
         except Exception as e:
             log(f"candidate {k} failed: {repr(e)[:300]}")

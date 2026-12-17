@@ -10,6 +10,7 @@ from . import render as R, captions as C, hooks as H
 
 W, H_ = 1920, 1080
 X_LUFS = -14.0
+EXPORT_MAX_S = 59.0   # under-1-minute rule (Dec 17 2026): the raw X clip must measure strictly under 59 s, so always < 60 s
 
 # ---------------------------------------------------------------- story-first scoring (computed on the real transcript)
 MONEY = re.compile(r"(\$\s?\d|\b\d[\d,.]*\s?(k|m|b|grand|thousand|million|billion|trillion|dollars|bucks|percent|%)\b|\b(one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|hundred|half a|a few|several)\s+(hundred\s+)?(thousand|million|billion)\b|\b\d+(\.\d+)?\s?(k|m)\b)", re.I)
@@ -40,9 +41,10 @@ def story_signals(text, meta_text=""):
     return max(0, min(100, s)), notes
 
 def length_pref(d):
-    """@katsuxbt clips are tight (median 40 s): full preference 25-60 s, partial 20-25 / 60-90, low beyond (never trims a story that needs longer)."""
-    if 25 <= d <= 60: return 1.0
-    if 20 <= d < 25 or 60 < d <= 90: return 0.6
+    """@katsuxbt clips are tight (median 40 s): full preference 25-58 s, partial 20-25. Under-1-minute rule (Dec 17 2026): every clip is kept
+    under 59 s, so anything longer scores low (it gets ended earlier on a complete sentence, or skipped, in elite.clamp_under_minute)."""
+    if 25 <= d <= 58: return 1.0
+    if 20 <= d < 25: return 0.6
     return 0.3
 
 def rank_key(f, sents, meta_text=""):
@@ -94,6 +96,7 @@ def render_raw_x(source, plan, words, work, out_path, crop=None):
     """RAW X clip: the clip's source window exactly as spoken (no pause/filler cuts), scaled/fitted to 1920x1080, no subtitles, no zoom, no overlays.
     Audio: loudness to -14 LUFS only (no voice filters). -> (path, duration)"""
     t0, t1 = plan["t0"], plan["t1"]
+    if t1 - t0 >= EXPORT_MAX_S: raise RuntimeError(f"under-1-minute rule: raw X window is {t1 - t0:.1f}s (limit {EXPORT_MAX_S:.0f}s)")
     try: sw, sh, _ = R.probe(source)
     except Exception: sw, sh = 1920, 1080
     vf = []

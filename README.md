@@ -1,3 +1,11 @@
+# Under 1 minute only (Dec 17 2026)
+Every clip ClipCut delivers is **under 60 seconds**, so it fits X as well as TikTok, Shorts and Reels. This overrides the brief's 60-90 s and 90-180 s tiers and the older 60-150 s `story` clips.
+- **Plan:** the source window of each clip (first word minus up to 0.10 s, to last word plus up to 0.25 s) is kept at **58.0 s or less** (`elite.HARD_MAX_S`). The RAW 16:9 X clip is exactly this window, and the edited 16:9 clip is this window minus removed pauses.
+- **Selection prompt:** asks the model for clips of 20-57 s and to pick the self-contained part of a longer story, or skip it.
+- **Clamping:** a longer moment is ended earlier, on the latest sentence that completes a thought and keeps the window within 58 s (`elite.clamp_under_minute`), before the first-time-viewer review, so the review judges the clip as delivered. If no such ending keeps at least ~20 s, the moment is rejected with the reason. A review fix can never push a clip back over the limit. Cuts are never mid-sentence or mid-word.
+- **Render/export:** the edited render and the raw X render refuse a window of 59 s or more; QC fails an edited clip that measures 59 s or more; after export, if the edited clip or the raw X clip measures **59.0 s or more** (`EXPORT_MAX_S`), the clip is not delivered. So every exported .mp4 is strictly under 60.0 s.
+- Tests: `python scripts/test_xstory.py`.
+
 # @katsuxbt X strategy (added Dec 17 2026, on top of the elite brief)
 The elite brief above still governs selection quality, the edited 16:9 clip, the clip card and the section-8 QC. On top of it, each delivered clip now also gets the @katsuxbt X package (clipper/xstory.py):
 - **Story-first ranking**: moments are ranked by a story score computed on the transcript (money figures, business deals, conflict, regret, candid admissions, story arc, names that appear in the video's title/description; generic tips lose points) plus a preference for tight 25-60 s clips, then the brief's own scores. The selection prompt also asks for self-contained money/conflict stories told by a recognisable speaker. Nothing is cut mid-sentence.
@@ -7,7 +15,7 @@ The elite brief above still governs selection quality, the edited 16:9 clip, the
 
 # ClipCut (telegram-clipper): elite clipping brief
 
-Since Dec 13 2026 the bot follows Hakuna's elite clipping brief word for word. The exact brief text is clipper/brief_verbatim.md and is the system prompt for both the selection pass and the first-time-viewer review. clipper/elite.py also enforces each section in code: 16:9 1920x1080 only (a vertical or square source gets the section-1 notice), whole-transcript analysis with no fixed clip count, sentence-boundary cuts with a transcript diff proving no meaning-changing word is dropped or reordered, 20-180 s tiers, word-for-word subtitles kept off faces, the section-7 clip card, and the section-8 QC that rejects failing clips and says why. Tests: python scripts/test_elite.py. Optional secret YT_COOKIES (cookies.txt text) for when YouTube bot-checks GitHub's servers.
+Since Dec 13 2026 the bot follows Hakuna's elite clipping brief word for word. The exact brief text is clipper/brief_verbatim.md and is the system prompt for both the selection pass and the first-time-viewer review. clipper/elite.py also enforces each section in code: 16:9 1920x1080 only (a vertical or square source gets the section-1 notice), whole-transcript analysis with no fixed clip count, sentence-boundary cuts with a transcript diff proving no meaning-changing word is dropped or reordered, 20-180 s tiers (capped under 60 s since Dec 17 2026), word-for-word subtitles kept off faces, the section-7 clip card, and the section-8 QC that rejects failing clips and says why. Tests: python scripts/test_elite.py. Optional secret YT_COOKIES (cookies.txt text) for when YouTube bot-checks GitHub's servers.
 
 # telegram-clipper
 Telegram bot (the first one we built, `@hakunaonchain-sketch/telegram-clipper`) that cuts clips from a podcast/stream link and sends them back for X. Runs free on GitHub Actions (public repo). See SETUP.md.
@@ -38,7 +46,7 @@ https://youtu.be/... speaker=Simu Liu @SimuLiu show=@KinoTv clips=3 len=long fro
 - `speaker=Name` (optional `@handle`): used in the hook and the `ft.` line. `speaker=Host & Guest` uses the guest. Without it the hook shows `[Speaker]` and the bot warns you.
 - `show=ShowName` or `show=@handle`: the podcast/show for the `ft.` line.
 - `clips=1..5`, `from=` / `to=`: as before.
-- `len=short | medium | long`: about 25-45 s, 45-70 s or 70-110 s (default 45-90 s, falling back to a complete 30-45 s story only if there is no 45 s one). `story`: 60-150 s raw 16:9, nothing cut.
+- `len=short | medium | long`: about 25-45 s, 45-70 s or 70-110 s (default 45-90 s, falling back to a complete 30-45 s story only if there is no 45 s one). `story`: was 60-150 s raw 16:9; since Dec 17 2026 capped under 60 s like every clip.
 - `badge`: add a small `@hakuna_clips` watermark (clean by default).
 - `vertical` (also `tiktok`, `shorts`, `reels`, `9:16`): ONLY when you want TikTok/Shorts. Runs the older finance pipeline below (clips under 60 s: raw 16:9 for X plus a captioned 9:16 with a 3 s hook, text and hashtags). `raw`/`nocap` is the older raw mode (both ratios, dead air cut).
 
@@ -80,7 +88,7 @@ Both outputs of a clip render at the same time; x264 `veryfast` at CRF 19; Whisp
 Add `raw` (or `nocap`) to the message, e.g. `https://youtu.be/... raw clips=3`. Same picking of payoff-ending moments, but: no subtitles, no hook text, no name tags, no badge (add `badge` to keep @hakuna_clips). Dead air over 0.45 s is cut to 120 ms of breath room each side, only between words and only where the audio is measured quiet; standalone um/uh/hmm of 0.2 s+ are cut; every join has a 30 ms audio fade; clips start about 120 ms before and end about 150 ms after the first and last word. Both 16:9 and face-tracked 9:16 are sent, then the exact transcript of the final cut as a message (a .txt file over 4096 characters): the words Whisper heard, only spacing, punctuation and capitals tidied, a paragraph at each long pause, no speaker labels (no diarization). The captioned mode is unchanged.
 
 ## Platform-smart output (X raw + TikTok/Shorts captioned)
-Default now: **FOR X** = 16:9 raw (untouched source window on its own cut: no captions, badge, overlay or pause cuts) + storytelling X caption (1-2 sentence story hook naming the speaker, then 2-4 exact quotes with speaker labels), and **FOR TIKTOK / SHORTS** = 9:16 captioned, pauses shortened, with TikTok/Shorts text + hashtags. Moments are picked finance-story-first (crashes, wealth won/lost, candid founder/investor confessions, full arc). `story` = X-only raw 16:9 clip of 60-150 s. `raw` mode is unchanged. Test: `python scripts/test_platform.py`.
+Default now: **FOR X** = 16:9 raw (untouched source window on its own cut: no captions, badge, overlay or pause cuts) + storytelling X caption (1-2 sentence story hook naming the speaker, then 2-4 exact quotes with speaker labels), and **FOR TIKTOK / SHORTS** = 9:16 captioned, pauses shortened, with TikTok/Shorts text + hashtags. Moments are picked finance-story-first (crashes, wealth won/lost, candid founder/investor confessions, full arc). `story` = X-only raw 16:9 clip (was 60-150 s; under 60 s since Dec 17 2026). `raw` mode is unchanged. Test: `python scripts/test_platform.py`.
 
 ## Running on your own Windows PC
 See [README-WINDOWS.md](README-WINDOWS.md): double-click `setup.bat`, then the bot runs as an always-on long-polling process (`python -m clipper.bot serve`) that starts at login. Turn the GitHub Actions schedule off once it works, so only one copy reads the bot's messages.

@@ -15,7 +15,7 @@ HELP = ("Send me a link (YouTube, Google Drive, direct video URL) or a video fil
         "I follow your elite clipping brief word for word (clipper/brief_verbatim.md in the repo):\n"
         "- I transcribe and study the WHOLE episode first, then pick only exceptional standalone moments. No fixed number: if only 2 are exceptional you get 2, if none you get none plus the reasons.\n"
         "- Every clip is 16:9 landscape 1920x1080. Never 9:16 or square. A vertical/square source gets a notice instead of a reformat.\n"
-        "- Natural length 20-180 s by tier (20-30 statement, 30-60 insight, 60-90 explanation, 90-180 story). Never padded.\n"
+        "- Under 1 minute, always: every clip (the edited 16:9 clip and the raw 16:9 X clip) is under 60 s, so it fits X as well as TikTok/Shorts/Reels. Target 20-58 s. A longer moment is ended earlier on the last sentence that completes the thought within 58 s, or skipped if that can't be done. Never padded.\n"
         "- Clean cut-in, pauses and um/uh removed without changing meaning, word-for-word subtitles with selective highlights kept off faces, subtle zoom only where it adds emphasis, -14 LUFS.\n"
         "- Each clip comes with its full clip card (title, exact timestamps, duration, opening hook, why it works, editing, subtitle and 16:9 framing instructions, ending, thumbnail text, caption) and the section-8 QC result. Clips that fail QC are not sent; I tell you which check they failed.\n\n"
         "Option: from=20:00 to=45:00 (only look at that part of a long video).\n\n"
